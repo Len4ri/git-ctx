@@ -291,7 +291,7 @@ def _build_span_anchor(raw_path: str, start: int, end: int, spec: str, repo_root
     )
 
 
-def _build_file_anchor(raw_path: str, repo_root: Path, cwd: Path | None) -> Anchor:
+def build_file_anchor(raw_path: str, repo_root: Path, cwd: Path | None = None) -> Anchor:
     rel_path = normalize_repo_path(repo_root, raw_path, cwd=cwd)
     full = safe_repo_file(repo_root, rel_path)
     lines, err = _read_file_lines_status(full)
@@ -321,7 +321,8 @@ def parse_and_build_anchor(spec: str, repo_root: Path, cwd: Path | None = None) 
     """Parse CLI anchor shorthand and compute its fingerprint against working tree.
 
     Checks literal file existence before glob detection so paths containing brackets
-    like `app/[id]/page.tsx:1-3` are anchored as real files/spans, not dead globs.
+    like `app/[id]/page.tsx:1-3` are anchored as real files/spans, and mistyped
+    bracketed paths fail cleanly instead of becoming dead globs (M1).
     """
     if not spec or not spec.strip():
         raise ValidationError(
@@ -336,20 +337,19 @@ def parse_and_build_anchor(spec: str, repo_root: Path, cwd: Path | None = None) 
         raw_path, start, end = m.group(1), int(m.group(2)), int(m.group(3))
         if _literal_file_exists(raw_path, repo_root, cwd):
             return _build_span_anchor(raw_path, start, end, spec, repo_root, cwd)
-        # If no glob wildcards (* or ?), treat as span error rather than silently creating a dead glob.
         if "*" not in raw_path and "?" not in raw_path:
             return _build_span_anchor(raw_path, start, end, spec, repo_root, cwd)
 
     # 2. Check literal file anchor BEFORE glob detection (supports `app/[id]/page.tsx`).
     if _literal_file_exists(spec, repo_root, cwd):
-        return _build_file_anchor(spec, repo_root, cwd)
+        return build_file_anchor(spec, repo_root, cwd)
 
-    # 3. Glob anchor (display scope only).
-    if any(ch in spec for ch in _GLOB_CHARS):
-        return Anchor(kind="glob", path=normalize_glob(spec))
+    # 3. Glob anchor only when wildcards (`*` or `?`) are present; paths with only `[` fall through to missing-file error (M1).
+    if "*" in spec or "?" in spec:
+        return Anchor(kind="glob", path=normalize_glob(spec, repo_root=repo_root, cwd=cwd))
 
     # 4. Standard whole-file anchor (emits clear file-missing / traversal error).
-    return _build_file_anchor(spec, repo_root, cwd)
+    return build_file_anchor(spec, repo_root, cwd)
 
 
 def find_span_in_lines(lines: list[str], span: Span, head_hashes: list[str] | None = None) -> int | None:

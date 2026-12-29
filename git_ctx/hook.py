@@ -102,6 +102,38 @@ def _extract_shell_command(tool_input: Any) -> str:
     return ""
 
 
+_MAX_SHELL_SCAN_CHARS = 8192
+_MAX_SHELL_TOKENS = 200
+_COMPOUND_OP_RE = re.compile(r"(?:&&|\|\||;|\n)")
+_HEREDOC_START_RE = re.compile(r"<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1")
+
+
+def _strip_heredocs(command: str) -> str:
+    """Drop heredoc bodies so large inline files/scripts don't waste hook time (M4)."""
+    if "<<" not in command:
+        return command[:_MAX_SHELL_SCAN_CHARS]
+    lines = command.split("\n")
+    out: list[str] = []
+    delim: str | None = None
+    total = 0
+    for line in lines:
+        if delim is not None:
+            if line.strip() == delim:
+                delim = None
+            continue
+        m = _HEREDOC_START_RE.search(line)
+        if m:
+            delim = m.group(2)
+        out.append(line)
+        total += len(line) + 1
+        if total >= _MAX_SHELL_SCAN_CHARS:
+            break
+    return "\n".join(out)[:_MAX_SHELL_SCAN_CHARS]
+
+
+def _is_pure_readonly_command(command: str) -> bool:
+    """True only if command is a single read-only command with no compound chains (L2)."""
+    return bool(_READONLY_CMD_RE.search(command)) and not bool(_COMPOUND_OP_RE.search(command))
 def _command_is_shell_edit(command: str) -> bool:
     """Detect genuine file-mutating shell commands without false-triggering on `grep '->'`, `> /dev/null`, or `awk '$1 > 5'`."""
     if _SHELL_INPLACE_EDIT_RE.search(command):
@@ -133,15 +165,15 @@ def _response_indicates_failure(payload: dict[str, Any], command: str = "") -> b
                 return True
         if resp.get("is_error") is True or resp.get("interrupted") is True:
             return True
-        # Never apply string heuristics to `git ctx note` or read-only search commands (M-2).
-        if _NOTE_CMD_RE.search(command) or _READONLY_CMD_RE.search(command):
+        # Never apply string heuristics to `git ctx note` or pure read-only search commands (M-2, L2).
+        if _NOTE_CMD_RE.search(command) or _is_pure_readonly_command(command):
             return False
         for text_key in ("stderr", "stdout", "output"):
             tval = resp.get(text_key)
             if isinstance(tval, str) and _STR_FAILURE_RE.search(tval):
                 return True
     elif isinstance(resp, str) and resp:
-        if _NOTE_CMD_RE.search(command) or _READONLY_CMD_RE.search(command):
+        if _NOTE_CMD_RE.search(command) or _is_pure_readonly_command(command):
             return False
         if _STR_FAILURE_RE.search(resp):
             return True
@@ -149,27 +181,40 @@ def _response_indicates_failure(payload: dict[str, Any], command: str = "") -> b
 
 
 def _shell_tokens_with_cwd(command: str, initial_cwd: Path) -> list[tuple[str, Path]]:
-    """Split shell pipelines/chains (|, ;, &&, ||), unwrap `bash -lc '...'`, and track `cd <dir>`."""
+    """Split shell pipelines/chains (|, ;, &&, ||, unquoted newlines), unwrap `bash -lc '...'`, track `cd`."""
     import shlex
 
-    # Unwrap simple `bash -lc '...'` / `sh -c "..."` wrappers.
+    command = _strip_heredocs(command)
     m_wrap = re.match(r"^\s*(?:/usr/bin/|/bin/)?(?:ba|z)?sh\s+-[a-zA-Z]*c\s+(['\"])(.*)\1\s*$", command, re.DOTALL)
     if m_wrap:
-        command = m_wrap.group(2)
+        command = _strip_heredocs(m_wrap.group(2))
 
     cur_cwd = initial_cwd
     out: list[tuple[str, Path]] = []
-    # Split on shell control operators outside quotes via shlex(punctuation_chars=True).
     try:
         lex = shlex.shlex(command, posix=True, punctuation_chars=True)
         lex.whitespace_split = True
-        raw_tokens = list(lex)
+        lex.whitespace = " \t\r"
+        raw_tokens: list[str] = []
+        for tok in lex:
+            # Split unquoted tokens containing embedded newlines when shlex keeps them attached.
+            if "\n" in tok and not (tok.startswith("'") or tok.startswith('"')):
+                parts = tok.split("\n")
+                for idx, part in enumerate(parts):
+                    if part:
+                        raw_tokens.append(part)
+                    if idx < len(parts) - 1:
+                        raw_tokens.append("\n")
+            else:
+                raw_tokens.append(tok)
+            if len(raw_tokens) >= _MAX_SHELL_TOKENS * 2:
+                break
     except ValueError:
-        raw_tokens = re.split(r"[\s|;&]+", command)
+        raw_tokens = re.split(r"[ \t\r]+", command)[: _MAX_SHELL_TOKENS * 2]
 
     segments: list[list[str]] = [[]]
     for tok in raw_tokens:
-        if tok in ("|", "||", "&&", ";", "&"):
+        if tok in ("|", "||", "&&", ";", "&", "\n"):
             if segments[-1]:
                 segments.append([])
         else:
@@ -190,14 +235,16 @@ def _shell_tokens_with_cwd(command: str, initial_cwd: Path) -> list[tuple[str, P
             continue
         for tok in seg:
             out.append((tok, cur_cwd))
+            if len(out) >= _MAX_SHELL_TOKENS:
+                return out
     return out
 
 
 def extract_existing_repo_paths_from_shell(command: str, repo_root: Path, cwd: Path) -> list[str]:
     """Best-effort extraction of existing repository file paths mentioned in a shell command.
 
-    Handles pipes, chains, `cd <dir> && ...`, `bash -lc '...'`, simple globs, and
-    never crashes on long tokens (>255 bytes / ENAMETOOLONG).
+    Handles pipes, chains, unquoted newlines, `cd <dir>`, `bash -lc '...'`, non-recursive globs,
+    strips heredoc bodies, caps tokens at 200, and skips `**` globs to keep hooks fast (M4, M5).
     """
     if not command or not command.strip():
         return []
@@ -208,7 +255,6 @@ def extract_existing_repo_paths_from_shell(command: str, repo_root: Path, cwd: P
         tok = raw_tok.strip().strip("'\"`,;()[]{}")
         if not tok or tok.startswith("-") or len(tok) > 1024:
             continue
-        # Skip tokens with any path component >255 bytes before touching the filesystem (H-3).
         if any(len(part.encode("utf-8", errors="ignore")) > 255 for part in tok.replace("\\", "/").split("/")):
             continue
         try:
@@ -224,15 +270,21 @@ def extract_existing_repo_paths_from_shell(command: str, repo_root: Path, cwd: P
         if not tok or tok in (".", "..", "/"):
             continue
 
-        # Expand simple non-recursive globs like `src/*.py` (capped to 5 matches).
+        # Expand strictly non-recursive globs (skip `**` so large trees are never walked, M4).
         if ("*" in tok or "?" in tok) and not tok.startswith("/"):
+            if "**" in tok:
+                continue
             try:
-                for match in sorted(seg_cwd.glob(tok))[:5]:
+                count = 0
+                for match in seg_cwd.glob(tok):
                     if match.is_file():
                         rel = normalize_repo_path(repo_root, str(match), cwd=seg_cwd)
                         if rel not in seen:
                             seen.add(rel)
                             found.append(rel)
+                        count += 1
+                        if count >= 5:
+                            break
             except (ValidationError, OSError, ValueError):
                 pass
             continue

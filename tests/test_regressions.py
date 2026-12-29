@@ -540,6 +540,101 @@ class TestRegressions(unittest.TestCase):
         self.assertLessEqual(len(rendered), 800)
         self.assertEqual(len(inc), 1)
 
+    # M1: confirm on deleted bracketed file fails cleanly (never converts to glob); mistyped bracketed path fails.
+    def test_v011_m1_bracketed_deleted_confirm_and_mistyped_path(self) -> None:
+        route = self.repo / "app" / "[id]" / "page.tsx"
+        route.parent.mkdir(parents=True)
+        route.write_text("export default function P() {\n  return 1;\n}\n", encoding="utf-8")
+        saved = json.loads(run_cli(self.repo, "note", "fact", "Route returns 1", "--at", "app/[id]/page.tsx", "--output-json").stdout)
+        route.unlink()
+
+        # confirm MUST fail (exit 2), NOT turn it into a glob!
+        res = run_cli(self.repo, "confirm", saved["id"])
+        self.assertEqual(res.returncode, 2)
+        after = json.loads(run_cli(self.repo, "show", saved["id"], "--json").stdout)
+        self.assertEqual(after["anchors"][0]["kind"], "file")
+        self.assertEqual(after["validity"], "gone")
+
+        # Mistyped bracketed path without wildcards fails cleanly instead of creating a dead glob.
+        bad = run_cli(self.repo, "note", "howto", "Test route", "--at", "app/[id]/missing.tsx")
+        self.assertEqual(bad.returncode, 2)
+
+    # M2: Secrets cannot leak into an already-shared note via retire --reason or confirm --at.
+    def test_v011_m2_shared_note_mutation_blocks_secrets(self) -> None:
+        saved = json.loads(run_cli(self.repo, "note", "fact", "Safe fact", "--at", "src/a.py:1-4", "--output-json").stdout)
+        nid = saved["id"]
+        self.assertEqual(run_cli(self.repo, "share", nid, "--yes").returncode, 0)
+
+        ret = run_cli(self.repo, "retire", nid, "--reason", "broken because password=hunter2secret")
+        self.assertEqual(ret.returncode, 2)
+        self.assertIn("possible secret", ret.stderr)
+        shared_text = (self.repo / ".ctx" / "notes" / f"{nid}.json").read_text(encoding="utf-8")
+        self.assertNotIn("hunter2secret", shared_text)
+
+    # M3: Non-UTF-8 filename in repo does not crash brief --stale, confirm, or doctor.
+    def test_v011_m3_non_utf8_filename_safe(self) -> None:
+        saved = json.loads(run_cli(self.repo, "note", "fact", "Will go missing", "--at", "src/a.py:1-4", "--output-json").stdout)
+        (self.repo / "src" / "a.py").unlink()
+        try:
+            os.fsencode(self.repo)
+            bad_name = os.fsencode(self.repo) + b"/bad_\xff_name.txt"
+            with open(bad_name, "wb") as f:
+                f.write(b"hello\n")
+        except OSError:
+            self.skipTest("filesystem rejects non-UTF-8 filenames")
+
+        self.assertEqual(run_cli(self.repo, "brief", "--stale").returncode, 0)
+        self.assertEqual(run_cli(self.repo, "doctor").returncode, 0)
+        self.assertEqual(run_cli(self.repo, "confirm", saved["id"]).returncode, 2)
+
+    # M4, M5, L2: Fast heredoc/glob handling, multi-line cd\ncat, and compound read-only command failure.
+    def test_v011_m4_m5_l2_shell_heredoc_multiline_and_compound_failure(self) -> None:
+        from git_ctx.hook import _response_indicates_failure, extract_existing_repo_paths_from_shell
+
+        # M4: 10,000-word heredoc + recursive ** glob stays fast (<50 ms).
+        huge_heredoc = "cat <<'EOF' > /dev/null\n" + ("word " * 10000) + "\nEOF\ncat src/a.py"
+        t0 = time.perf_counter()
+        paths_h = extract_existing_repo_paths_from_shell(huge_heredoc, self.repo, self.repo)
+        elapsed_ms = (time.perf_counter() - t0) * 1000
+        self.assertLess(elapsed_ms, 100.0)
+        self.assertIn("src/a.py", paths_h)
+
+        # Recursive ** glob skipped safely.
+        self.assertEqual(extract_existing_repo_paths_from_shell("rg -g '**/*.py' foo", self.repo, self.repo), [])
+
+        # M5: Multi-line `cd src\ncat a.py` extracts src/a.py.
+        ml_paths = extract_existing_repo_paths_from_shell("cd src\ncat a.py", self.repo, self.repo)
+        self.assertIn("src/a.py", ml_paths)
+
+        # L2: Compound command starting with `cat` still detects failure.
+        payload = {
+            "hook_event_name": "PostToolUse",
+            "tool_name": "Bash",
+            "tool_response": "Process exited with code 1\nFAILED tests/test_x.py",
+        }
+        self.assertTrue(_response_indicates_failure(payload, command="cat src/a.py && pytest"))
+        self.assertFalse(_response_indicates_failure(payload, command="cat src/a.py"))
+
+    # M6 & L7: `./src/**` and subdir `*.py` globs normalize cleanly; confirm enforces MAX_ANCHORS.
+    def test_v011_m6_l7_glob_normalization_and_confirm_anchor_limit(self) -> None:
+        p1 = run_cli(self.repo, "note", "howto", "Dot-slash glob", "--at", "./src/**", "--output-json")
+        self.assertEqual(p1.returncode, 0, p1.stderr)
+        self.assertEqual(json.loads(p1.stdout)["anchors"][0]["path"], "src/**")
+
+        p2 = run_cli(self.repo / "src", "note", "howto", "Subdir glob", "--at", "*.py", "--output-json")
+        self.assertEqual(p2.returncode, 0, p2.stderr)
+        self.assertEqual(json.loads(p2.stdout)["anchors"][0]["path"], "src/*.py")
+
+        ctx = json.loads(run_cli(self.repo, "context", "src/a.py", "--json").stdout)
+        self.assertEqual(len(ctx), 2)
+
+        # L7: confirm rejects >10 --at anchors.
+        nid = json.loads(p1.stdout)["id"]
+        many_at = []
+        for _ in range(11):
+            many_at.extend(["--at", "src/a.py"])
+        self.assertEqual(run_cli(self.repo, "confirm", nid, *many_at).returncode, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

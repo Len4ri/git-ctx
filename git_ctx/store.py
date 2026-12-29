@@ -410,6 +410,13 @@ def mutate_note(repo: RepoInfo, id_query: str, mutator: Callable[[StoredNote], N
             assert_safe_shared_dir(repo, for_write=True)
 
         mutator(stored)
+        # Guard against introducing secrets into an already-shared note via retire/confirm (M2).
+        if stored.visibility == "shared" or has_shared:
+            hits = scan_note_secrets(stored.note)
+            if hits:
+                raise ValidationError(
+                    f"refusing to write possible secret into shared note {stored.note.id} ({', '.join(hits)})",
+                )
         stored.note.updated_at = utc_now_iso()
         atomic_write_json(stored.path, stored.note.to_dict())
 

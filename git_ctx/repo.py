@@ -77,6 +77,9 @@ def _fast_discover_standard_repo(start: Path) -> RepoInfo | None:
             head: str | None = None
             if head_text.startswith("ref: "):
                 ref = head_text[5:].strip()
+                # Reftable repos store `ref: refs/heads/.invalid` in HEAD -> fall back to git rev-parse (L3).
+                if ref == "refs/heads/.invalid":
+                    return None
                 if ref.startswith("refs/heads/"):
                     branch = ref[len("refs/heads/") :]
                 ref_file = dot_git / ref
@@ -151,16 +154,27 @@ def is_working_tree_dirty(repo_root: Path) -> bool:
 
 
 def list_repo_files(repo_root: Path, limit: int = 2000) -> list[str]:
-    """Return bounded list of tracked + non-ignored untracked repo-relative file paths (-z handles non-ASCII)."""
-    proc = _run_git(["ls-files", "-z", "--cached", "--others", "--exclude-standard"], repo_root)
+    """Return bounded list of UTF-8 tracked + untracked repo-relative paths (skips non-UTF-8 safely)."""
+    proc = subprocess.run(
+        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+        cwd=str(repo_root),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+    )
     if proc.returncode != 0:
         return []
     out: list[str] = []
-    for rel in proc.stdout.split("\x00"):
-        if rel:
-            out.append(rel)
-            if len(out) >= limit:
-                break
+    for raw_rel in proc.stdout.split(b"\x00"):
+        if not raw_rel:
+            continue
+        try:
+            rel = raw_rel.decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+        out.append(rel)
+        if len(out) >= limit:
+            break
     return out
 
 
@@ -266,9 +280,11 @@ def assert_safe_shared_dir(repo: RepoInfo, for_write: bool = False) -> None:
             raise CtxError(f"shared notes directory escapes repository root: {repo.shared_notes_dir}") from exc
 
 
-def normalize_glob(raw_glob: str) -> str:
-    """Validate and normalize a display-only glob pattern."""
+def normalize_glob(raw_glob: str, repo_root: Path | None = None, cwd: Path | None = None) -> str:
+    """Validate and normalize a display-only glob pattern, honoring subdirectory cwd and stripping `./`."""
     cleaned = raw_glob.replace("\\", "/").strip()
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
     if not cleaned or "\x00" in cleaned:
         raise ValidationError(f"invalid glob pattern: {raw_glob!r}")
     ensure_valid_utf8(cleaned, "glob pattern", as_validation=True)
@@ -277,6 +293,15 @@ def normalize_glob(raw_glob: str) -> str:
             f"glob pattern must be repo-relative without '..': '{raw_glob}'",
             example='git ctx note howto "Run integration tests with -k auth" --at "src/auth/**"',
         )
+    if repo_root is not None and cwd is not None and not cleaned.startswith("**/"):
+        try:
+            rel_cwd = cwd.resolve().relative_to(repo_root.resolve()).as_posix()
+            if rel_cwd and rel_cwd != ".":
+                prefix = rel_cwd + "/"
+                if not cleaned.startswith(prefix):
+                    cleaned = prefix + cleaned
+        except ValueError:
+            pass
     err = validate_glob_syntax(cleaned)
     if err:
         raise ValidationError(

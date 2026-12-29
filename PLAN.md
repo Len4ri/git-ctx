@@ -64,7 +64,7 @@ Note schema (`v: 1`):
 - `why` is required for `dead_end` (observed result + conditions) and `decision` (rationale).
 - Atomic writes via temp file + `fsync` + `os.replace`.
 - Malformed, oversized (>64 KB), or `v > 1` files are skipped with a warning and never break reads.
-- `share` scans for secrets, strips `session`/`client`, previews the file, and moves it to `.ctx/notes/<ulid>.json`. Never stages or commits.
+- `share` scans for secrets, strips `session`/`client`, previews the file, and copies it to `.ctx/notes/<ulid>.json` (retaining the private copy for other worktrees/branches). Never stages or commits.
 
 ---
 

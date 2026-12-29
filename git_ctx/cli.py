@@ -10,6 +10,7 @@ from typing import Any
 
 from .model import (
     CtxError,
+    MAX_ANCHORS,
     MAX_BATCH_NOTES,
     MAX_WHY_LEN,
     Note,
@@ -167,8 +168,10 @@ def _cmd_note(args: Any, repo: Any, cwd: Path) -> int:
 
 
 def _emit_warnings(warnings: list[str]) -> None:
+    from .render import sanitize_text
+
     for w in warnings:
-        print(f"warning: {w}", file=sys.stderr)
+        print(f"warning: {sanitize_text(w)}", file=sys.stderr)
 
 
 def _cmd_context(args: Any, repo: Any, cwd: Path) -> int:
@@ -230,10 +233,18 @@ def _cmd_show(args: Any, repo: Any) -> int:
 
 
 def _cmd_confirm(args: Any, repo: Any, cwd: Path) -> int:
-    from .anchor import FileCache, find_moved_span_in_repo, find_span_in_file, parse_and_build_anchor
+    from .anchor import (
+        FileCache,
+        build_file_anchor,
+        find_moved_span_in_repo,
+        find_span_in_file,
+        parse_and_build_anchor,
+    )
     from .render import render_json, short_id
     from .store import StoredNote, mutate_note
 
+    if args.at and len(args.at) > MAX_ANCHORS:
+        raise ValidationError(f"at most {MAX_ANCHORS} anchors allowed per note ({len(args.at)} given)")
     explicit_anchors = [parse_and_build_anchor(spec, repo.root, cwd=cwd) for spec in (args.at or [])]
 
     def _apply_confirm(stored: StoredNote) -> None:
@@ -253,7 +264,8 @@ def _cmd_confirm(args: Any, repo: Any, cwd: Path) -> int:
             if a.kind == "glob":
                 rebuilt.append(a)
             elif a.kind == "file":
-                rebuilt.append(parse_and_build_anchor(a.path, repo.root))
+                # Always rebuild file anchors as files, never falling back to globs (M1).
+                rebuilt.append(build_file_anchor(a.path, repo.root))
             elif a.kind == "span" and a.span is not None:
                 found_start = find_span_in_file(a.path, a.span, cache)
                 if found_start is not None:
