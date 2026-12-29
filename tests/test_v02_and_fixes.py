@@ -525,9 +525,11 @@ class TestV012FixesAndV02Features(unittest.TestCase):
         from git_ctx.repo import discover_repo
         from git_ctx.store import scan_secrets
 
-        # H1: Sharing a note anchored to a gitignored .env strips credential-assignment anchor labels!
+        # H1/B2: Sharing a note anchored to a gitignored .env drops ALL auto-captured anchor labels!
         (self.repo / ".gitignore").write_text(".env\n", encoding="utf-8")
-        (self.repo / ".env").write_text("DB_PASSWORD=supersecret99\nHOST=localhost\nPORT=5432\n", encoding="utf-8")
+        (self.repo / ".env").write_text(
+            "STRIPE_SECRET_KEY=abcdef123456\nDB_PASSWORD=supersecret99\nPORT=5432\n", encoding="utf-8"
+        )
         run_git(self.repo, "add", ".gitignore")
         run_git(self.repo, "commit", "-q", "-m", "ignore env")
         env_note = json.loads(
@@ -535,10 +537,11 @@ class TestV012FixesAndV02Features(unittest.TestCase):
         )
         sh = run_cli(self.repo, "share", env_note["id"], "--yes")
         self.assertEqual(sh.returncode, 0, sh.stderr)
-        shared_env_text = (self.repo / ".ctx" / "notes" / f"{env_note['id']}.json").read_text(encoding="utf-8")
-        self.assertNotIn("supersecret99", shared_env_text)
+        shared_env_obj = json.loads((self.repo / ".ctx" / "notes" / f"{env_note['id']}.json").read_text(encoding="utf-8"))
+        self.assertIsNone(shared_env_obj["anchors"][0].get("label"))
+        self.assertNotIn("abcdef123456", json.dumps(shared_env_obj))
 
-        # H2: Private edit with a secret on another branch NEVER leaks into shared copy on confirm or retire!
+        # H2/B3: Private edit with a secret on another branch NEVER leaks into shared copy on confirm or retire!
         n2 = json.loads(
             run_cli(self.repo, "note", "fact", "Clean shared fact", "--at", "src/a.py:1-4", "--output-json").stdout
         )
@@ -548,11 +551,16 @@ class TestV012FixesAndV02Features(unittest.TestCase):
         run_git(self.repo, "add", ".ctx/notes")
         run_git(self.repo, "commit", "-q", "-m", "share note on other branch")
 
-        # Switch to main where .ctx/notes/<nid2>.json does not exist; taint the private copy.
+        # Switch to main where .ctx/notes/<nid2>.json does not exist; taint the private copy
+        # and give it a strictly newer updated_at so the test never races the 1-second clock (B3).
         run_git(self.repo, "checkout", "-q", "main")
         self.assertEqual(
             run_cli(self.repo, "confirm", nid2, "--text", "db password=hunter2secret99").returncode, 0
         )
+        priv_path2 = self.repo / ".git" / "ctx" / "notes" / f"{nid2}.json"
+        priv_data2 = json.loads(priv_path2.read_text(encoding="utf-8"))
+        priv_data2["updated_at"] = "2099-01-01T00:00:00Z"
+        priv_path2.write_text(json.dumps(priv_data2, indent=2) + "\n", encoding="utf-8")
 
         # Switch back to shared-branch: plain confirm must REFUSE to write secret into shared copy!
         run_git(self.repo, "checkout", "-q", "shared-branch")
@@ -561,21 +569,51 @@ class TestV012FixesAndV02Features(unittest.TestCase):
         shared_after_confirm = (self.repo / ".ctx" / "notes" / f"{nid2}.json").read_text(encoding="utf-8")
         self.assertNotIn("hunter2secret99", shared_after_confirm)
 
-        # Plain retire succeeds on shared-branch AND keeps clean shared text (only patches retirement metadata)!
+        # B1: If the shared copy is unreadable (e.g. git merge conflict), BOTH confirm and retire refuse cleanly!
+        shared_path2 = self.repo / ".ctx" / "notes" / f"{nid2}.json"
+        clean_shared_raw = shared_path2.read_text(encoding="utf-8")
+        shared_path2.write_text("<<<<<<< HEAD\n{broken\n=======\n}conflict\n>>>>>>> other\n", encoding="utf-8")
+        self.assertEqual(run_cli(self.repo, "confirm", nid2).returncode, 1)
+        self.assertEqual(run_cli(self.repo, "retire", nid2, "--reason", "done").returncode, 1)
+        self.assertNotIn("hunter2secret99", shared_path2.read_text(encoding="utf-8"))
+        shared_path2.write_text(clean_shared_raw, encoding="utf-8")
+
+        # Plain retire succeeds on valid shared copy AND keeps clean shared text (only patches retirement metadata)!
         r_proc = run_cli(self.repo, "retire", nid2, "--reason", "done")
         self.assertEqual(r_proc.returncode, 0, r_proc.stderr)
-        shared_after_retire = json.loads((self.repo / ".ctx" / "notes" / f"{nid2}.json").read_text(encoding="utf-8"))
+        shared_after_retire = json.loads(shared_path2.read_text(encoding="utf-8"))
         self.assertEqual(shared_after_retire["status"], "retired")
         self.assertEqual(shared_after_retire["text"], "Clean shared fact")
         self.assertNotIn("hunter2secret99", json.dumps(shared_after_retire))
 
-        # M4: Wider secret scanner catches quoted special chars, AUTH_TOKEN, token=, sk_test_, without type FPs.
-        self.assertTrue(scan_secrets('DB_PASSWORD="p@ssw0rd!2024"'))
-        self.assertTrue(scan_secrets("AUTH_TOKEN=abcdef123456"))
-        self.assertTrue(scan_secrets("token=mysecretvalue99"))
-        self.assertTrue(scan_secrets("sk_test_1234567890abcdefghij"))
-        self.assertEqual(scan_secrets("token: string; password: string;"), [])
-        self.assertEqual(scan_secrets("auth_token = get_token(user)"), [])
+        # M4/B2: Wider linear-time secret scanner catches quoted passphrases, SECRET_KEY, DB_PASS, etc.,
+        # without false positives on type annotations, indexing, or prose, and stays fast on large base64.
+        for secret_sample in (
+            'DB_PASSWORD="p@ssw0rd!2024"',
+            'DB_PASSWORD="correct horse battery"',
+            "STRIPE_SECRET_KEY=abcdef123456",
+            "SECRET_KEY=django-insecure-12345",
+            "JWT_SECRET_VALUE=superlongjwtval",
+            "DB_PASS=mysecretpass",
+            "PASSWORD=get_rich_99",
+            "AUTH_TOKEN=abcdef123456",
+            "token=mysecretvalue99",
+            "sk_test_1234567890abcdefghij",
+        ):
+            self.assertTrue(scan_secrets(secret_sample), f"expected secret hit for {secret_sample!r}")
+        for benign_sample in (
+            "token: string; password: string;",
+            "auth_token = get_token(user)",
+            "token = tokens[0]",
+            "secret: SecretStr",
+            "the token: expires after 30s",
+        ):
+            self.assertEqual(scan_secrets(benign_sample), [], f"unexpected false positive for {benign_sample!r}")
+
+        import time as _time
+        t0 = _time.perf_counter()
+        self.assertEqual(scan_secrets("A" * 10000), [])
+        self.assertLess((_time.perf_counter() - t0) * 1000, 100.0)
 
         # M2: Project-level install refuses symlink escaping repo.root!
         outside_cfg = Path(self.td.name) / "fake_global_settings.json"
@@ -650,6 +688,20 @@ class TestV012FixesAndV02Features(unittest.TestCase):
             w_proc = run_cli(repo2, "note", "fact", "should fail", "--at", "f.py:1-3")
             self.assertEqual(w_proc.returncode, 1)
             self.assertIn("symlinked private directory", w_proc.stderr)
+            h_proc = run_cli(
+                repo2,
+                "hook",
+                "claude",
+                stdin_data=json.dumps({
+                    "session_id": "symlink-sess",
+                    "cwd": str(repo2),
+                    "hook_event_name": "PostToolUse",
+                    "tool_name": "Edit",
+                    "tool_input": {"file_path": str(repo2 / "f.py")},
+                }),
+            )
+            self.assertEqual(h_proc.returncode, 0)
+            self.assertEqual(list(outside_priv.rglob("*")), [])
         finally:
             td2.cleanup()
 

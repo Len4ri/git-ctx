@@ -40,11 +40,15 @@ class RepoInfo:
         return self.shared_ctx_dir / "notes"
 
     @property
+    def cache_dir(self) -> Path:
+        return self.private_ctx_dir / "cache"
+
+    @property
     def cache_file(self) -> Path:
         # Per-worktree cache stored INSIDE <common-dir>/ctx/cache/ so Codex workspace-write
         # writable_roots covers it while linked worktrees still stay isolated.
         wt_hash = hashlib.sha256(str(self.git_dir).encode("utf-8")).hexdigest()[:12]
-        return self.private_ctx_dir / "cache" / f"{wt_hash}.json"
+        return self.cache_dir / f"{wt_hash}.json"
 
 
 def _run_git(args: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
@@ -376,9 +380,9 @@ def assert_safe_shared_dir(repo: RepoInfo, for_write: bool = False) -> None:
 
 
 def assert_safe_private_dir(repo: RepoInfo, for_write: bool = False) -> None:
-    """Ensure <git-common-dir>/ctx and its notes dir are not symlinks and stay inside common_dir."""
+    """Ensure <git-common-dir>/ctx and its subdirs are not symlinks and stay inside common_dir."""
     common_resolved = repo.common_dir.resolve()
-    for d in (repo.private_ctx_dir, repo.private_notes_dir):
+    for d in (repo.private_ctx_dir, repo.private_notes_dir, repo.sessions_dir, repo.cache_dir):
         if d.is_symlink():
             raise CtxError(f"refusing to use symlinked private directory: {d}")
         if d.exists():
@@ -389,11 +393,12 @@ def assert_safe_private_dir(repo: RepoInfo, for_write: bool = False) -> None:
             except ValueError as exc:
                 raise CtxError(f"private directory escapes git common dir: {d}") from exc
     if for_write:
-        resolved = _resolve_preserving_nonexistent(repo.private_notes_dir)
-        try:
-            resolved.relative_to(common_resolved)
-        except ValueError as exc:
-            raise CtxError(f"private notes directory escapes git common dir: {repo.private_notes_dir}") from exc
+        for target in (repo.private_notes_dir, repo.sessions_dir, repo.cache_dir):
+            resolved = _resolve_preserving_nonexistent(target)
+            try:
+                resolved.relative_to(common_resolved)
+            except ValueError as exc:
+                raise CtxError(f"private directory escapes git common dir: {target}") from exc
 
 
 def _escape_literal_brackets(seg: str) -> str:

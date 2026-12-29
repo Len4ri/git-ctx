@@ -160,7 +160,7 @@ All hooks are **fail-open** (internal errors log to `<git-common-dir>/ctx/hook.l
   ```bash
   mkdir -p "$(git rev-parse --git-common-dir)/ctx" && touch "$(git rev-parse --git-common-dir)/ctx/trust-shared"
   ```
-- **Best-effort secret scanning on shared notes:** `git ctx share` and any mutation touching a shared note scan for common API keys, private keys, and credential assignments (dropping anchor labels that match credential assignments on share, while still allowing `retire` on an already-tainted note). Always review `.ctx/notes/` before committing.
+- **Best-effort secret scanning on shared notes:** `git ctx share` and any mutation touching a shared note scan for common API keys, private keys, and credential assignments, drop auto-captured anchor labels on shared copies so ignored files never leak through labels, and refuse to overwrite unreadable/conflicted shared files (while still allowing `retire` on a valid tainted note). Always review `.ctx/notes/` before committing.
 - **Untrusted-data framing & sanitization:** hook output strips ANSI escapes, control characters, and invisible bidi/zero-width/tag Unicode characters, and labels every block as data, not instructions.
 - **Path containment:** symlinks escaping the repository root and paths under `.git/` are rejected; note storage refuses symlinked `.ctx` and `.git/ctx` directories, and project-level hook installs refuse symlinks escaping the repository root.
 

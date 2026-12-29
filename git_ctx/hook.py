@@ -10,9 +10,9 @@ from pathlib import Path
 from typing import Any
 
 from .anchor import FileCache
-from .model import ValidationError
+from .model import CtxError, ValidationError
 from .render import render_brief_text, render_context_text, sanitize_text
-from .repo import RepoInfo, discover_repo, normalize_repo_path
+from .repo import RepoInfo, assert_safe_private_dir, discover_repo, normalize_repo_path
 from .select import filter_unshown, mark_shown, select_for_brief_with_meta, select_for_paths
 from .store import (
     SessionState,
@@ -52,7 +52,10 @@ def _log_hook_error(cwd: Path | None, exc: BaseException) -> None:
         import traceback
 
         repo = discover_repo(cwd)
+        assert_safe_private_dir(repo, for_write=True)
         log_path = repo.private_ctx_dir / "hook.log"
+        if log_path.is_symlink():
+            return
         log_path.parent.mkdir(parents=True, exist_ok=True)
         if log_path.is_file() and log_path.stat().st_size > _MAX_HOOK_LOG_BYTES:
             log_path.write_text("", encoding="utf-8")
@@ -556,15 +559,16 @@ def _summarize_safe_command(cmd: str) -> str | None:
             break
     if not parts:
         return None
-    return sanitize_text(redact_secrets(" ".join(parts)))[:80] or None
+    joined = " ".join(parts)[:256]
+    return sanitize_text(redact_secrets(joined))[:80] or None
 
 
 def _try_update_session(repo: RepoInfo, session_key: str, fn: Any) -> tuple[bool, Any]:
-    """Run locked session update; degrade gracefully (False, None) if session dir is unwritable (Opus M-f)."""
+    """Run locked session update; degrade gracefully (False, None) if session dir is unwritable/unsafe (Opus M-f / L1)."""
     try:
         _, res = update_session_state(repo, session_key, fn)
         return True, res
-    except OSError:
+    except (OSError, CtxError):
         return False, None
 
 

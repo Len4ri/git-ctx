@@ -48,12 +48,12 @@ STRONG_SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("Private Key Header", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
     ("Bearer/JWT Token", re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b")),
     ("Bearer Header Token", re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]{20,}\b")),
-    ("URI Credentials", re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@]+:[^/\s@]{4,}@[^\s/]+")),
+    ("URI Credentials", re.compile(r"(?<![A-Za-z0-9+.-])[a-zA-Z][a-zA-Z0-9+.-]{1,20}://[^/\s:@]+:[^/\s@]{4,}@[^\s/]+")),
 ]
 
-# Heuristic credential assignment pattern — skips common type annotations, env lookups, and function calls.
+# Linear-time heuristic credential assignment pattern — skips type annotations, prose, env lookups, calls & indexing.
 _CRED_ASSIGN_RE = re.compile(
-    r"""(?i)(?:['"]?[A-Z0-9_]*(?:password|passwd|secret|api[_-]?key|(?:auth[_-]?|access[_-]?|refresh[_-]?|api[_-]?)?token|private[_-]?key|secret[_-]?access[_-]?key)['"]?)\s*[:=]\s*(?:(['"])([^\s'"]{6,})\1|()([A-Za-z0-9/+=._!@#$%^&*-]{6,}))(?!\s*\()"""
+    r"""(?i)(?<![A-Za-z0-9_])(['"]?)(?:[A-Z0-9_]{0,40}_)?(?:password|passwd|pass|secret(?:[_-]?[A-Z0-9_]{1,24})?|api[_-]?key|(?:auth[_-]?|access[_-]?|refresh[_-]?|api[_-]?)?token|private[_-]?key)\1\s*([:=])\s*(?:(['"])([^'"\n]{6,})\3|()([A-Za-z0-9/+=._!@#$%^&*-]{6,}))(?!\s*[\(\[])"""
 )
 _BENIGN_CRED_VALUES = frozenset({
     "string", "number", "boolean", "object", "unknown", "optional", "nullable",
@@ -65,16 +65,20 @@ _BENIGN_CRED_VALUES = frozenset({
 
 def _has_cred_assignment(text: str) -> bool:
     for m in _CRED_ASSIGN_RE.finditer(text):
-        quote = m.group(1) if m.group(1) is not None else ""
-        val = m.group(2) if m.group(2) is not None else (m.group(4) or "")
+        sep = m.group(2)
+        quote = m.group(3) or ""
+        val = m.group(4) if m.group(4) is not None else (m.group(6) or "")
         low = val.lower().rstrip(";,")
         if low in _BENIGN_CRED_VALUES:
             continue
-        if not quote and (
-            low.startswith(("env.", "os.", "self.", "this.", "props.", "config.", "settings.", "process."))
-            or low.startswith(("get_", "load_", "read_", "fetch_", "parse_"))
-        ):
-            continue
+        if not quote:
+            # Avoid false positives on type annotations (`secret: SecretStr`) and prose (`the token: expires after`).
+            if sep == ":" and low.isalpha():
+                continue
+            if low.startswith(("env.", "os.", "self.", "this.", "props.", "config.", "settings.", "process.")):
+                continue
+            if low.startswith(("get_", "load_", "read_", "fetch_", "parse_")) and not any(c.isdigit() for c in low):
+                continue
         return True
     return False
 
@@ -118,7 +122,7 @@ def redact_secrets(text: str) -> str:
         out = rx.sub("<redacted>", out)
 
     def _sub_cred(m: re.Match[str]) -> str:
-        val = m.group(2) if m.group(2) is not None else (m.group(4) or "")
+        val = m.group(4) if m.group(4) is not None else (m.group(6) or "")
         return m.group(0).replace(val, "<redacted>") if val else m.group(0)
 
     out = _CRED_ASSIGN_RE.sub(_sub_cred, out)
@@ -503,22 +507,17 @@ def resolve_note_by_id(repo: RepoInfo, id_query: str) -> StoredNote:
 
 
 def _sanitized_shared_anchors(anchors: list[Anchor]) -> list[Anchor]:
-    """Strip anchor labels that look like credential assignments so gitignored secrets cannot leak on share (H1)."""
-    out: list[Anchor] = []
-    for a in anchors:
-        label = a.label
-        if label and scan_secrets(label, include_assignments=True):
-            label = None
-        out.append(
-            Anchor(
-                kind=a.kind,
-                path=a.path,
-                span=a.span,
-                sha256=a.sha256,
-                label=label,
-            )
+    """Drop auto-captured anchor labels on shared copies so gitignored lines can never leak (B2/H1)."""
+    return [
+        Anchor(
+            kind=a.kind,
+            path=a.path,
+            span=a.span,
+            sha256=a.sha256,
+            label=None,
         )
-    return out
+        for a in anchors
+    ]
 
 
 def _sanitized_shared_copy(note: Note) -> Note:
@@ -571,7 +570,13 @@ def mutate_note(
         existing_shared: Note | None = None
         if stored.visibility == "shared" or has_shared:
             assert_safe_shared_dir(repo, for_write=True)
-            existing_shared = _load_single_note_file(shared_path) if has_shared else None
+            if has_shared:
+                existing_shared = _load_single_note_file(shared_path)
+                if existing_shared is None:
+                    raise CtxError(
+                        f"shared copy at {shared_path} is unreadable or unsupported; "
+                        f"resolve it before modifying note {stored.note.id}"
+                    )
 
         mutator(stored)
 
@@ -718,6 +723,7 @@ def update_session_state(
     mutator: Callable[[SessionState], Any],
 ) -> tuple[SessionState, Any]:
     """Locked read-modify-write for per-session state."""
+    assert_safe_private_dir(repo, for_write=True)
     state_path, lock_path = _session_paths(repo, session_key)
     with _file_lock(lock_path):
         state = SessionState(session_key=session_key)
