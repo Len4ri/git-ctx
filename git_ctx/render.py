@@ -5,9 +5,10 @@ from __future__ import annotations
 import difflib
 import json
 import re
+import shlex
 from typing import Any
 
-from .anchor import FileCache, _sha256_text, split_lines_lf
+from .anchor import FileCache, MIN_SPAN_NONBLANK_LINES, _sha256_text, split_lines_lf
 from .model import EvaluatedNote
 from .repo import RepoInfo, git_show_file_bytes, is_working_tree_dirty
 
@@ -65,9 +66,17 @@ def _anchor_summary(ev: EvaluatedNote) -> str:
         return f"{ev.moved_to}{extra}"
     if not ev.note.anchors:
         return ""
-    a = ev.note.anchors[0]
+    # Prefer the anchor matching ev.matched_paths so multi-anchor notes display the file being read (Opus M9).
+    chosen_idx = 0
+    if ev.matched_paths:
+        mset = set(ev.matched_paths)
+        for idx, a in enumerate(ev.note.anchors):
+            if a.path in mset:
+                chosen_idx = idx
+                break
+    a = ev.note.anchors[chosen_idx]
     if a.kind == "span" and a.span is not None:
-        start = ev.resolved_lines.get(0, a.span.start_hint)
+        start = ev.resolved_lines.get(chosen_idx, a.span.start_hint)
         end = start + a.span.lines - 1
         return f"{a.path}:{start}-{end}{extra}"
     return f"{a.path}{extra}"
@@ -381,8 +390,17 @@ def _map_span_through_diff(old_lines: list[str], new_lines: list[str], start_0: 
     return ns, min(ne, len(new_lines))
 
 
+def _format_anchor_spec(ev: EvaluatedNote, idx: int) -> str:
+    a = ev.note.anchors[idx]
+    if a.kind == "span" and a.span is not None:
+        start = ev.resolved_lines.get(idx, a.span.start_hint)
+        end = start + a.span.lines - 1
+        return f"{a.path}:{start}-{end}"
+    return a.path
+
+
 def render_diff_for_note(ev: EvaluatedNote, repo: RepoInfo, cache: FileCache | None = None) -> str:
-    """Render unified diff between anchored code at note.commit and working tree, with suggested --at range."""
+    """Render unified diff between anchored code at note.commit and working tree, with safe suggested --at command."""
     fc = cache or FileCache(repo.root)
     n = ev.note
     sid = short_id(n.id)
@@ -394,6 +412,9 @@ def render_diff_for_note(ev: EvaluatedNote, repo: RepoInfo, cache: FileCache | N
     content_anchors = [(idx, a) for idx, a in enumerate(n.anchors) if a.kind in ("span", "file")]
     if not content_anchors:
         return "No file or span anchors to diff."
+
+    suggested_replacements: dict[int, str] = {}
+    any_diff = False
 
     for idx, a in content_anchors:
         target_path = ev.moved_to if (ev.moved_to and ev.moved_anchor_index == idx) else a.path
@@ -433,8 +454,12 @@ def render_diff_for_note(ev: EvaluatedNote, repo: RepoInfo, cache: FileCache | N
                     )
                 )
                 if diff_lines:
+                    any_diff = True
                     out.extend(_sanitize_diff_line(dl) for dl in diff_lines[:80])
-                    out.append(f"Suggested re-anchor (verify first): git ctx confirm {sid} --at {sanitize_text(target_path)}:{ns}-{ne}")
+                    if sum(1 for l in new_slice if l.strip()) >= MIN_SPAN_NONBLANK_LINES:
+                        suggested_replacements[idx] = f"{target_path}:{ns}-{ne}"
+                    else:
+                        suggested_replacements[idx] = target_path
                 else:
                     out.append(f"No diff in anchored span ({sanitize_text(target_path)}:{ns}-{ne}).")
             else:
@@ -455,10 +480,19 @@ def render_diff_for_note(ev: EvaluatedNote, repo: RepoInfo, cache: FileCache | N
                 )
             )
             if diff_lines:
+                any_diff = True
                 out.extend(_sanitize_diff_line(dl) for dl in diff_lines[:80])
-                out.append(f"Suggested re-anchor (verify first): git ctx confirm {sid} --at {sanitize_text(target_path)}")
+                suggested_replacements[idx] = target_path
             else:
                 out.append(f"No diff in anchored file ({sanitize_text(target_path)}).")
+
+    # Print ONE safe, shell-quoted command containing EVERY anchor to keep (Opus H2 / M6, Neon M5).
+    if any_diff and suggested_replacements:
+        at_flags = []
+        for idx in range(len(n.anchors)):
+            spec = suggested_replacements.get(idx, _format_anchor_spec(ev, idx))
+            at_flags.append(f"--at {shlex.quote(spec)}")
+        out.append(f"Suggested re-anchor (verify first): git ctx confirm {sid} {' '.join(at_flags)}")
 
     return "\n".join(out)
 

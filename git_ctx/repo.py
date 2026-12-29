@@ -162,7 +162,7 @@ def is_working_tree_dirty(repo_root: Path) -> bool:
     return proc.returncode == 0 and bool(proc.stdout)
 
 
-def list_repo_files(repo_root: Path, limit: int = 2000) -> tuple[list[str], bool]:
+def list_repo_files(repo_root: Path, limit: int | None = 2000) -> tuple[list[str], bool]:
     """Return (paths, truncated) of UTF-8 tracked + untracked repo-relative paths."""
     proc = _run_git_bytes(["ls-files", "-z", "--cached", "--others", "--exclude-standard"], repo_root)
     if proc.returncode != 0:
@@ -176,7 +176,7 @@ def list_repo_files(repo_root: Path, limit: int = 2000) -> tuple[list[str], bool
             rel = raw_rel.decode("utf-8")
         except UnicodeDecodeError:
             continue
-        if len(out) >= limit:
+        if limit is not None and len(out) >= limit:
             truncated = True
             break
         out.append(rel)
@@ -184,7 +184,7 @@ def list_repo_files(repo_root: Path, limit: int = 2000) -> tuple[list[str], bool
 
 
 def list_diff_paths(repo_root: Path, base: str | None = None) -> list[str]:
-    """Return changed (modified/added/renamed) + untracked repo-relative paths against base or HEAD."""
+    """Return changed + untracked repo-relative paths against merge-base(base, HEAD) or HEAD."""
     seen: set[str] = set()
     out: list[str] = []
 
@@ -201,20 +201,26 @@ def list_diff_paths(repo_root: Path, base: str | None = None) -> list[str]:
                 out.append(rel)
 
     if base:
-        p1 = _run_git_bytes(["diff", "-z", "--name-only", base], repo_root)
+        if base.startswith("-"):
+            raise ValidationError(
+                f"invalid git diff base '{base}' (cannot start with '-')",
+                example="git ctx context --diff main",
+            )
+        # Prefer merge-base(base, HEAD) so upstream commits on `base` aren't mixed into branch diffs (Opus M4).
+        mb = _run_git(["merge-base", base, "HEAD"], repo_root)
+        diff_target = mb.stdout.strip() if (mb.returncode == 0 and mb.stdout.strip()) else base
+        p1 = _run_git_bytes(["diff", "-z", "--name-only", diff_target, "--"], repo_root)
         if p1.returncode != 0:
             raise CtxError(f"invalid git diff base '{base}': {p1.stderr.decode('utf-8', errors='replace').strip()}")
         _add_z(p1.stdout)
     else:
-        # Compare working tree + index against HEAD (falls back to unstaged + staged if HEAD unborn).
-        p1 = _run_git_bytes(["diff", "-z", "--name-only", "HEAD"], repo_root)
+        p1 = _run_git_bytes(["diff", "-z", "--name-only", "HEAD", "--"], repo_root)
         if p1.returncode == 0:
             _add_z(p1.stdout)
         else:
-            _add_z(_run_git_bytes(["diff", "-z", "--name-only"], repo_root).stdout)
-            _add_z(_run_git_bytes(["diff", "-z", "--name-only", "--cached"], repo_root).stdout)
+            _add_z(_run_git_bytes(["diff", "-z", "--name-only", "--"], repo_root).stdout)
+            _add_z(_run_git_bytes(["diff", "-z", "--name-only", "--cached", "--"], repo_root).stdout)
 
-    # Also include untracked non-ignored files.
     p_untracked = _run_git_bytes(["ls-files", "-z", "--others", "--exclude-standard"], repo_root)
     if p_untracked.returncode == 0:
         _add_z(p_untracked.stdout)
@@ -392,6 +398,25 @@ def _escape_existing_bracket_dirs(pattern: str, repo_root: Path) -> str:
     return "/".join(out)
 
 
+def _normalize_glob_slashes(raw: str) -> str:
+    """Convert path-separator backslashes to `/` while preserving glob escapes like `\\[`, `\\]`, `\\*`, `\\?`."""
+    out: list[str] = []
+    i = 0
+    n = len(raw)
+    while i < n:
+        if raw[i] == "\\" and i + 1 < n:
+            nxt = raw[i + 1]
+            if nxt in ("[", "]", "*", "?", "\\"):
+                out.append("\\" + nxt)
+            else:
+                out.append("/" + nxt)
+            i += 2
+        else:
+            out.append(raw[i])
+            i += 1
+    return "".join(out)
+
+
 def normalize_glob(raw_glob: str, repo_root: Path | None = None, cwd: Path | None = None) -> str:
     """Validate and normalize a display-only glob pattern.
 
@@ -400,7 +425,7 @@ def normalize_glob(raw_glob: str, repo_root: Path | None = None, cwd: Path | Non
       existing repo files, otherwise keeps repo-relative so `src/auth/**` works from `tests/`.
     - Escapes literal bracketed directories (e.g. `app/[id]/**`, `app/[user-id]/*.tsx`) that exist on disk.
     """
-    cleaned = raw_glob.replace("\\", "/").strip()
+    cleaned = _normalize_glob_slashes(raw_glob.strip())
     if not cleaned or "\x00" in cleaned:
         raise ValidationError(f"invalid glob pattern: {raw_glob!r}")
     ensure_valid_utf8(cleaned, "glob pattern", as_validation=True)
@@ -443,15 +468,13 @@ def normalize_glob(raw_glob: str, repo_root: Path | None = None, cwd: Path | Non
             )
         cleaned = _clean_glob_segments(cleaned)
         if repo_root is not None and rel_cwd and not cleaned.startswith("**/"):
-            # Escape brackets in rel_cwd prefix if present (e.g. cwd = app/[id]).
             escaped_cwd = "/".join(_escape_literal_brackets(p) for p in rel_cwd.split("/"))
             cwd_candidate = f"{escaped_cwd}/{cleaned}"
             repo_candidate = _escape_existing_bracket_dirs(cleaned, repo_root)
             cwd_candidate = _escape_existing_bracket_dirs(cwd_candidate, repo_root)
-            # Check which form matches existing files in the repo (cwd-relative first, then repo-relative).
             from .anchor import glob_matches
 
-            repo_files, _ = list_repo_files(repo_root, limit=2000)
+            repo_files, _ = list_repo_files(repo_root, limit=None)
             cwd_has_match = any(glob_matches(cwd_candidate, f) for f in repo_files)
             repo_has_match = any(glob_matches(repo_candidate, f) for f in repo_files)
             if cwd_has_match:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import shlex
 import sys
 from pathlib import Path
 from typing import Any
@@ -18,6 +19,7 @@ from .store import (
     load_all_notes,
     prune_old_sessions,
     redact_secrets,
+    repo_trusts_shared_notes,
     update_session_state,
 )
 
@@ -26,13 +28,14 @@ _PATCH_FILE_RE = re.compile(r"^\*\*\*\s+(?:Update File|Add File|Delete File|Move
 _LINE_SUFFIX_RE = re.compile(r"^(.+?):\d+(?:-\d+)?$")
 _SHELL_INPLACE_EDIT_RE = re.compile(r"\b(?:sed\s+(?:-[a-zA-Z]*i|--in-place\b|-E\s+-[a-zA-Z]*i)|perl\s+-[a-zA-Z]*i|tee\b|mv\b|apply_patch\b)")
 _READONLY_CMD_RE = re.compile(r"^\s*(?:grep|egrep|fgrep|rg|ag|cat|head|tail|less|more|sed\s+-n|awk|git\s+(?:log|show|diff|grep|status))\b")
+_EXPLICIT_EXIT_ZERO_RE = re.compile(r"(?m)(?:^Process exited with code 0\b|^Exit code:?\s*0\b|^exited with status 0\b)")
 _EXPLICIT_EXIT_FAIL_RE = re.compile(r"(?m)(?:^Process exited with code [1-9]\d*|^Exit code:?\s*[1-9]\d*|^exited with status [1-9]\d*)")
 _STR_FAILURE_RE = re.compile(
     r"(?m)(?:^Process exited with code [1-9]\d*|^Exit code:?\s*[1-9]\d*|^exited with status [1-9]\d*|"
     r"^Command failed|^Traceback \(most recent call last\):|^FAILED\b)"
 )
 _COMPOUND_OP_RE = re.compile(r"(?:&&|\|\||\||&|;|\n)")
-_HEREDOC_START_RE = re.compile(r"(?<!<)<<-?(?!<)\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1")
+_HEREDOC_START_RE = re.compile(r"(?<!<)<<-?(?!<)\s*(['\"]?)([A-Za-z0-9_.-]+)\1")
 _QUOTED_STR_RE = re.compile(r"'[^']*'|\"(?:\\.|[^\"\\])*\"")
 
 _CLAUDE_READ_TOOLS = frozenset({"Read"})
@@ -129,6 +132,34 @@ def _unwrap_shell_wrapper(command: str) -> str:
     return m.group(2) if m else command
 
 
+def _is_quoted_at(line: str, pos: int) -> bool:
+    """Accurately check whether `pos` in `line` lies inside single or double quotes."""
+    in_s = False
+    in_d = False
+    i = 0
+    while i < pos:
+        ch = line[i]
+        if in_s:
+            if ch == "'":
+                in_s = False
+        elif in_d:
+            if ch == "\\" and i + 1 < pos:
+                i += 2
+                continue
+            if ch == '"':
+                in_d = False
+        else:
+            if ch == "\\" and i + 1 < pos:
+                i += 2
+                continue
+            if ch == "'":
+                in_s = True
+            elif ch == '"':
+                in_d = True
+        i += 1
+    return in_s or in_d
+
+
 def _strip_heredocs(command: str) -> str:
     """Drop heredoc bodies ONLY when a matching terminator line exists; ignore `<<<` and quoted `<<`."""
     if "<<" not in command:
@@ -141,27 +172,26 @@ def _strip_heredocs(command: str) -> str:
         line = lines[i]
         out.append(line)
         total += len(line) + 1
-        # Detect heredoc operator only outside quoted strings and never for `<<<`.
-        unquoted_line = _QUOTED_STR_RE.sub(" ", line)
-        # Re-check delimiters on the original line for `<<'EOF'` while ignoring quoted `<<` inside `'1 << n'`.
-        m = None
-        if "<<" in unquoted_line:
-            m = _HEREDOC_START_RE.search(line)
-            if m and m.start() < len(line):
-                # Ensure the matched `<<` wasn't inside a single/double quoted string before it.
-                prefix = line[: m.start()]
-                if prefix.count("'") % 2 == 1 or prefix.count('"') % 2 == 1:
-                    m = None
-        if m:
-            delim = m.group(2)
-            # Only strip if a genuine terminator line actually exists later in the command!
-            term_idx: int | None = None
-            for j in range(i + 1, len(lines)):
-                if lines[j].strip() == delim:
-                    term_idx = j
-                    break
-            if term_idx is not None:
-                i = term_idx + 1
+        delims = [
+            m.group(2)
+            for m in _HEREDOC_START_RE.finditer(line)
+            if not _is_quoted_at(line, m.start())
+        ]
+        if delims:
+            # Handle single or multiple heredocs on one line by advancing past each terminator in order.
+            scan_idx = i + 1
+            advanced = False
+            for delim in delims:
+                found_at: int | None = None
+                for j in range(scan_idx, len(lines)):
+                    if lines[j].strip() == delim:
+                        found_at = j
+                        break
+                if found_at is not None:
+                    scan_idx = found_at + 1
+                    advanced = True
+            if advanced:
+                i = scan_idx
                 if total >= _MAX_SHELL_SCAN_CHARS:
                     break
                 continue
@@ -172,15 +202,16 @@ def _strip_heredocs(command: str) -> str:
 
 
 def _is_pure_readonly_command(command: str) -> bool:
-    return bool(_READONLY_CMD_RE.search(command)) and not bool(_COMPOUND_OP_RE.search(command))
+    unquoted = _QUOTED_STR_RE.sub(" ", command)
+    return bool(_READONLY_CMD_RE.search(command)) and not bool(_COMPOUND_OP_RE.search(unquoted))
 
 
 def _command_is_shell_edit(command: str) -> bool:
-    """Detect file-mutating shell commands on heredoc-stripped input."""
+    """Detect file-mutating shell commands on heredoc-stripped, unquoted input."""
     stripped = _strip_heredocs(_unwrap_shell_wrapper(command))
-    if _SHELL_INPLACE_EDIT_RE.search(stripped):
-        return True
     unquoted = _QUOTED_STR_RE.sub(" ", stripped)
+    if _SHELL_INPLACE_EDIT_RE.search(unquoted):
+        return True
     for m in re.finditer(r"(?<![0-9<>=!-])>{1,2}\s*([^\s;&|]+)", unquoted):
         target = m.group(1)
         if target in ("/dev/null", "&1", "&2"):
@@ -208,8 +239,6 @@ def _response_indicates_failure(payload: dict[str, Any], *, client: str = "", co
                 return True
         if resp.get("is_error") is True or resp.get("interrupted") is True:
             return True
-        # Claude Code fires PostToolUse ONLY on exit 0 (failures go to PostToolUseFailure);
-        # never scan Claude exit-0 stdout with string heuristics (Neon H3).
         if client == "claude" and event == "PostToolUse":
             return False
         text_blobs = [resp.get(k) for k in ("stderr", "stdout", "output") if isinstance(resp.get(k), str)]
@@ -223,7 +252,8 @@ def _response_indicates_failure(payload: dict[str, Any], *, client: str = "", co
 
     if not combined:
         return False
-    # Always honor explicit non-zero exit code lines even on `git ctx note` (Opus M-e).
+    if _EXPLICIT_EXIT_ZERO_RE.search(combined):
+        return False
     if _EXPLICIT_EXIT_FAIL_RE.search(combined):
         return True
     if _NOTE_CMD_RE.search(command) or _is_pure_readonly_command(command):
@@ -232,7 +262,7 @@ def _response_indicates_failure(payload: dict[str, Any], *, client: str = "", co
 
 
 def _tokenize_shell_preserving_quotes(command: str) -> list[tuple[str, bool]]:
-    """Return [(token, was_quoted), ...] splitting on shell ops and unquoted newlines without `#` eating paths."""
+    """Return [(token, was_quoted), ...] splitting on shell ops (incl. <, >) and unquoted newlines."""
     tokens: list[tuple[str, bool]] = []
     buf: list[str] = []
     quoted = False
@@ -275,7 +305,6 @@ def _tokenize_shell_preserving_quotes(command: str) -> list[tuple[str, bool]]:
             i += 1
             continue
 
-        # Outside quotes
         if ch == "\\" and i + 1 < n:
             escaped = True
             i += 1
@@ -290,7 +319,6 @@ def _tokenize_shell_preserving_quotes(command: str) -> list[tuple[str, bool]]:
             quoted = True
             i += 1
             continue
-        # `#` starts a shell comment ONLY at token boundary (never mid-word like `c#d.py`).
         if ch == "#" and not buf:
             nl = command.find("\n", i)
             if nl == -1:
@@ -307,14 +335,18 @@ def _tokenize_shell_preserving_quotes(command: str) -> list[tuple[str, bool]]:
             _flush()
             i += 1
             continue
-        if ch in ("|", "&", ";", "(", ")"):
+        if ch in ("|", "&", ";", "(", ")", "<", ">"):
             _flush()
-            if ch in ("|", "&") and i + 1 < n and command[i + 1] == ch:
-                tokens.append((ch + ch, False))
-                i += 2
+            if ch in ("|", "&", "<", ">") and i + 1 < n and command[i + 1] == ch:
+                if ch == "<" and i + 2 < n and command[i + 2] == "<":
+                    tokens.append(("<<<", False))
+                    i += 3
+                else:
+                    tokens.append((ch + ch, False))
+                    i += 2
             else:
                 tokens.append((ch, False))
-            i += 1
+                i += 1
             continue
         buf.append(ch)
         i += 1
@@ -324,26 +356,22 @@ def _tokenize_shell_preserving_quotes(command: str) -> list[tuple[str, bool]]:
 
 
 def _shell_tokens_with_cwd(command: str, initial_cwd: Path) -> list[tuple[str, Path]]:
-    """Split shell pipelines/chains/unquoted newlines/subshells, unwrap `bash -lc`, and track `cd`."""
+    """Split shell pipelines/chains/unquoted newlines/subshells, preserving subshell cwd scope (Opus H4)."""
     unwrapped = _unwrap_shell_wrapper(command)
     cleaned = _strip_heredocs(unwrapped)
     raw_tokens = _tokenize_shell_preserving_quotes(cleaned)
 
-    segments: list[list[tuple[str, bool]]] = [[]]
-    for tok, is_q in raw_tokens:
-        if not is_q and tok in ("|", "||", "&&", ";", "&", "\n", "(", ")"):
-            if segments[-1]:
-                segments.append([])
-        else:
-            segments[-1].append((tok, is_q))
-
     cur_cwd = initial_cwd
+    cwd_stack: list[Path] = []
     out: list[tuple[str, Path]] = []
-    for seg in segments:
-        if not seg:
-            continue
-        if seg[0][0] == "cd" and len(seg) >= 2:
-            target = seg[1][0]
+    cur_seg: list[tuple[str, bool]] = []
+
+    def _flush_seg() -> None:
+        nonlocal cur_cwd
+        if not cur_seg:
+            return
+        if cur_seg[0][0] == "cd" and len(cur_seg) >= 2:
+            target = cur_seg[1][0]
             if not any(len(part.encode("utf-8", errors="ignore")) > 255 for part in target.split("/")):
                 try:
                     cand = (cur_cwd / target).resolve() if not Path(target).is_absolute() else Path(target).resolve()
@@ -351,15 +379,34 @@ def _shell_tokens_with_cwd(command: str, initial_cwd: Path) -> list[tuple[str, P
                         cur_cwd = cand
                 except (OSError, ValueError):
                     pass
+        else:
+            for tok, is_q in cur_seg:
+                if is_q and "\n" in tok:
+                    continue
+                out.append((tok, cur_cwd))
+                if len(out) >= _MAX_SHELL_TOKENS:
+                    break
+        cur_seg.clear()
+
+    for tok, is_q in raw_tokens:
+        if len(out) >= _MAX_SHELL_TOKENS:
+            break
+        if not is_q and tok == "(":
+            _flush_seg()
+            cwd_stack.append(cur_cwd)
+        elif not is_q and tok == ")":
+            _flush_seg()
+            if cwd_stack:
+                cur_cwd = cwd_stack.pop()
+        elif not is_q and tok in ("|", "||", "&&", ";", "&", "\n"):
+            _flush_seg()
+        elif not is_q and tok in ("<", ">", ">>", "<<", "<<<"):
+            # Redirection operators separate file tokens without ending the current command.
             continue
-        for tok, is_q in seg:
-            # Skip multi-line quoted strings (e.g. commit messages) so they don't trigger path delivery.
-            if is_q and "\n" in tok:
-                continue
-            out.append((tok, cur_cwd))
-            if len(out) >= _MAX_SHELL_TOKENS:
-                return out
-    return out
+        else:
+            cur_seg.append((tok, is_q))
+    _flush_seg()
+    return out[:_MAX_SHELL_TOKENS]
 
 
 def _bounded_glob_files(base_dir: Path, pattern: str, max_matches: int = 5, max_visited: int = _MAX_GLOB_VISITED) -> list[Path]:
@@ -457,15 +504,59 @@ def _session_key_from_payload(payload: dict[str, Any]) -> str | None:
 
 
 def _repo_has_project_claude_hooks(repo: RepoInfo) -> bool:
-    """Prevent double-firing when both `--user` and project `.claude/settings.local.json` hooks exist."""
-    proj = repo.root / ".claude" / "settings.local.json"
-    if not proj.is_file():
-        return False
-    try:
-        text = proj.read_text(encoding="utf-8", errors="replace")
-        return "hook claude" in text
-    except OSError:
-        return False
+    """Parse project Claude settings (both settings.local.json and settings.json) to prevent double-firing."""
+    from .install import _is_git_ctx_hook_cmd
+
+    for rel in (".claude/settings.local.json", ".claude/settings.json"):
+        p = repo.root / rel
+        if not p.is_file():
+            continue
+        try:
+            data = json.loads(p.read_text(encoding="utf-8", errors="replace"))
+        except Exception:
+            continue
+        hooks = data.get("hooks") if isinstance(data, dict) else None
+        if not isinstance(hooks, dict):
+            continue
+        for entries in hooks.values():
+            if not isinstance(entries, list):
+                continue
+            for entry in entries:
+                if isinstance(entry, dict) and isinstance(entry.get("hooks"), list):
+                    if any(_is_git_ctx_hook_cmd(h, "claude") for h in entry["hooks"]):
+                        return True
+    return False
+
+
+def _summarize_safe_command(cmd: str) -> str | None:
+    """Extract only program + first safe non-secret argument for Stop prefill (Opus M6/M7)."""
+    if not cmd or not cmd.strip():
+        return None
+    unwrapped = _unwrap_shell_wrapper(cmd)
+    tokens = _tokenize_shell_preserving_quotes(unwrapped)
+    parts: list[str] = []
+    for tok, _ in tokens:
+        if tok in ("|", "||", "&&", ";", "&", "\n", "(", ")", "<", ">", ">>"):
+            if parts:
+                break
+            continue
+        # Skip leading env var assignments like TOKEN=... or DB_PASS=...
+        if not parts and "=" in tok and not tok.startswith("-"):
+            continue
+        if len(parts) == 0:
+            parts.append(tok)
+        elif len(parts) == 1:
+            # Never include flag values that might be credentials or URLs with credentials.
+            low = tok.lower()
+            if tok.startswith("-") or "=" in tok or "://" in tok or any(
+                k in low for k in ("pass", "token", "secret", "key", "auth", "bearer")
+            ):
+                break
+            parts.append(tok)
+            break
+    if not parts:
+        return None
+    return sanitize_text(redact_secrets(" ".join(parts)))[:80] or None
 
 
 def _try_update_session(repo: RepoInfo, session_key: str, fn: Any) -> tuple[bool, Any]:
@@ -478,13 +569,13 @@ def _try_update_session(repo: RepoInfo, session_key: str, fn: Any) -> tuple[bool
 
 
 def _build_prefilled_stop_reason(state: SessionState) -> str:
-    """Build a concrete, prefilled Stop reminder using redacted last failed cmd & edited path (Opus #5)."""
-    path_hint = state.last_edited_paths[0] if state.last_edited_paths else "<file:start-end>"
+    """Build a shell-safe prefilled Stop reminder using shlex.quote (Opus M6/M7)."""
+    path_hint = shlex.quote(state.last_edited_paths[0]) if state.last_edited_paths else "<file:start-end>"
     if state.last_failed_cmd:
-        safe_cmd = sanitize_text(redact_secrets(state.last_failed_cmd))[:100].replace('"', "'")
-        cmd_example = f'git ctx note dead_end "<what you tried>" --why "{safe_cmd} failed: <observed>" --at {sanitize_text(path_hint)}'
+        why_arg = shlex.quote(f"{state.last_failed_cmd} failed: <observed>")
+        cmd_example = f'git ctx note dead_end "<what you tried>" --why {why_arg} --at {path_hint}'
     else:
-        cmd_example = f'git ctx note <dead_end|decision|howto> "<text>" --why "<reason>" --at {sanitize_text(path_hint)}'
+        cmd_example = f'git ctx note <dead_end|decision|howto> "<text>" --why "<reason>" --at {path_hint}'
     return (
         "git-ctx: You edited files and hit a command failure without recording a note. "
         f"If you learned something non-obvious, save it with:\n  {cmd_example}\n"
@@ -504,9 +595,19 @@ def process_hook_payload(
     cwd = Path(cwd_raw) if isinstance(cwd_raw, str) and cwd_raw else (default_cwd or Path.cwd())
     repo = discover_repo(cwd)
 
-    # When invoked from user-level `~/.claude/settings.json`, avoid double-firing with project hooks.
     if user_level and client == "claude" and _repo_has_project_claude_hooks(repo):
         return None
+
+    # Security boundary (Opus H5): user-level hooks load ONLY private notes by default
+    # unless the user explicitly opted this clone into shared notes outside the working tree.
+    allow_shared = (not user_level) or repo_trusts_shared_notes(repo)
+
+    # Silent-when-empty promise (Opus H3): user-level hooks exit immediately on ALL events
+    # (never creating .git/ctx/sessions/ or blocking Stop) in repos with 0 allowed notes.
+    if user_level:
+        allowed_loaded = load_all_notes(repo, include_shared=allow_shared)
+        if not allowed_loaded.notes:
+            return None
 
     event_name = payload.get("hook_event_name") or payload.get("event") or ""
     if not isinstance(event_name, str) or not event_name:
@@ -517,8 +618,7 @@ def process_hook_payload(
     if event_name == "SessionStart":
         prune_old_sessions(repo)
         source = payload.get("source")
-        loaded = load_all_notes(repo)
-        # User-level global hook stays completely silent in repos with zero notes (Opus #4).
+        loaded = load_all_notes(repo, include_shared=allow_shared)
         if user_level and not loaded.notes:
             return None
 
@@ -562,7 +662,6 @@ def process_hook_payload(
             }
         }
 
-    # Claude PreToolUse on Edit|Write|MultiEdit: surface unseen dead_end/decision/howto BEFORE edit lands!
     if event_name == "PreToolUse":
         tool_name = str(payload.get("tool_name") or "")
         if tool_name not in _CLAUDE_EDIT_TOOLS:
@@ -570,7 +669,7 @@ def process_hook_payload(
         target_paths = _normalize_valid_paths(_extract_claude_paths(payload.get("tool_input")), repo, cwd)
         if not target_paths:
             return None
-        loaded = load_all_notes(repo, target_paths=target_paths)
+        loaded = load_all_notes(repo, target_paths=target_paths, include_shared=allow_shared)
         if not loaded.notes:
             return None
         items = select_for_paths(loaded.notes, repo, target_paths, cache=FileCache(repo.root))
@@ -611,7 +710,7 @@ def process_hook_payload(
         tool_name = str(payload.get("tool_name") or "")
         if session_key is not None and tool_name in _SHELL_TOOLS:
             cmd = _extract_shell_command(payload.get("tool_input"))
-            safe_cmd = sanitize_text(redact_secrets(cmd))[:120] if cmd else None
+            safe_cmd = _summarize_safe_command(cmd)
 
             def _mark_fail(state: SessionState) -> None:
                 state.command_failed = True
@@ -645,7 +744,7 @@ def process_hook_payload(
             failed = _response_indicates_failure(payload, client=client, command=cmd)
             if failed:
                 mark_failed = True
-                failed_cmd_snippet = sanitize_text(redact_secrets(cmd))[:120] if cmd else None
+                failed_cmd_snippet = _summarize_safe_command(cmd)
             elif _NOTE_CMD_RE.search(cmd):
                 mark_note_saved = True
 
@@ -676,7 +775,7 @@ def process_hook_payload(
                 _try_update_session(repo, session_key, _record_flags_only)
             return None
 
-        loaded = load_all_notes(repo, target_paths=target_paths)
+        loaded = load_all_notes(repo, target_paths=target_paths, include_shared=allow_shared)
         cache = FileCache(repo.root)
         items = select_for_paths(loaded.notes, repo, target_paths, cache=cache, focus_range=focus_range)
 

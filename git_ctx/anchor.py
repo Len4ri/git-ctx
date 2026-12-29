@@ -50,6 +50,21 @@ def split_lines_lf(text: str) -> list[str]:
     return lines
 
 
+def dedent_span_lines(span_lines: list[str]) -> list[str]:
+    """Uniformly strip only the common minimum leading indentation + trailing whitespace.
+
+    Survives wrapping a block inside `if`/`try`/`def` while preserving relative indentation
+    so Python/YAML control-flow edits are NEVER masked as `current` (H1).
+    """
+    indents = [
+        len(line) - len(line.lstrip(" \t"))
+        for line in span_lines
+        if line.strip()
+    ]
+    common = min(indents) if indents else 0
+    return [line[common:].rstrip() if line.strip() else "" for line in span_lines]
+
+
 def _read_file_lines_status(path: Path) -> tuple[list[str] | None, str | None]:
     """Return (lines, error_reason). error_reason is 'missing' | 'too_large' | 'unreadable' | None."""
     try:
@@ -257,6 +272,9 @@ class FileCache:
         if not commit:
             return {}
         if commit not in self._renames:
+            # Cap distinct rename lookups per invocation to avoid O(N) git diffs in large repos (Opus M2).
+            if len(self._renames) >= 5:
+                return {}
             self._renames[commit] = find_git_renames_since(self.repo_root, commit)
         return self._renames[commit]
 
@@ -301,10 +319,10 @@ def _build_span_anchor(raw_path: str, start: int, end: int, spec: str, repo_root
     digest = _sha256_text("\n".join(span_lines))
     head = _line_head_hash(span_lines[0])
     tail = _line_head_hash(span_lines[-1])
-    ws_lines = [l.strip() for l in span_lines]
+    ws_lines = dedent_span_lines(span_lines)
     ws_digest = _sha256_text("\n".join(ws_lines))
-    ws_head = _line_head_hash(ws_lines[0])
-    ws_tail = _line_head_hash(ws_lines[-1])
+    ws_head = _line_head_hash(span_lines[0].strip())
+    ws_tail = _line_head_hash(span_lines[-1].strip())
 
     head_hashes = [_line_head_hash(l) for l in lines]
     occ = 0
@@ -407,7 +425,7 @@ def _scan_windows(
     def _window_hash(idx: int) -> str:
         chunk = lines[idx : idx + span_len]
         if strip_lines:
-            return _sha256_text("\n".join(l.strip() for l in chunk))
+            return _sha256_text("\n".join(dedent_span_lines(chunk)))
         return _sha256_text("\n".join(chunk))
 
     if occurrences <= 1 and 0 <= hint_idx <= max_start:

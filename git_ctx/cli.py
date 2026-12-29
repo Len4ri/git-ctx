@@ -26,12 +26,16 @@ from .model import (
 
 
 def _fast_hook_dispatch(argv: list[str]) -> int | None:
-    """Bypass argparse on `git ctx hook <client> [--user]` to minimize hook startup latency."""
-    if len(argv) >= 2 and argv[0] == "hook" and argv[1] in ("claude", "codex"):
+    """Bypass argparse on `git ctx hook <client> [--user]` (letting `-h`/`--help` fall through)."""
+    if (
+        len(argv) >= 2
+        and argv[0] == "hook"
+        and argv[1] in ("claude", "codex")
+        and all(a == "--user" for a in argv[2:])
+    ):
         from .hook import run_hook_stdin
 
-        user_level = "--user" in argv[2:]
-        return run_hook_stdin(argv[1], user_level=user_level)
+        return run_hook_stdin(argv[1], user_level=("--user" in argv[2:]))
     return None
 
 
@@ -43,7 +47,7 @@ def _warn_if_glob_matches_nothing(repo: Any, anchors: list[Any]) -> None:
     globs = [a for a in anchors if a.kind == "glob"]
     if not globs:
         return
-    repo_files, _ = list_repo_files(repo.root, limit=2000)
+    repo_files, _ = list_repo_files(repo.root, limit=None)
     for a in globs:
         if not any(glob_matches(a.path, f) for f in repo_files):
             print(
@@ -266,10 +270,12 @@ def _cmd_brief(args: Any, repo: Any) -> int:
     if args.diff is not None:
         base = None if args.diff == "__HEAD__" else args.diff
         diff_paths = list_diff_paths(repo.root, base=base)
-        items = select_for_paths(loaded.notes, repo, diff_paths, cache=cache, include_gone=True) if diff_paths else []
+        all_diff = select_for_paths(loaded.notes, repo, diff_paths, cache=cache, include_gone=True) if diff_paths else []
+        gone_count = sum(1 for e in all_diff if e.validity == "gone")
         if args.stale:
-            items = [e for e in items if e.validity in ("needs_check", "gone", "code_changed", "moved")]
-        gone_count = sum(1 for e in items if e.validity == "gone")
+            items = [e for e in all_diff if e.validity in ("needs_check", "gone", "code_changed", "moved")]
+        else:
+            items = [e for e in all_diff if e.validity != "gone"]
     else:
         items, gone_count = select_for_brief_with_meta(loaded.notes, repo, stale_only=args.stale, cache=cache)
 
@@ -288,7 +294,7 @@ def _cmd_brief(args: Any, repo: Any) -> int:
         if text:
             print(text)
 
-    if args.fail_on_stale and any(e.validity in ("needs_check", "gone", "moved") for e in items):
+    if args.fail_on_stale and (gone_count > 0 or any(e.validity in ("needs_check", "gone", "moved") for e in items)):
         return 1
     return 0
 
@@ -391,6 +397,7 @@ def _cmd_confirm(args: Any, repo: Any, cwd: Path) -> int:
             note.text = args.text.strip()
         if args.why is not None:
             note.why = args.why.strip() or None
+        validate_new_note_fields(note.kind, note.text, note.why, explicit_anchors or note.anchors)
 
         if explicit_anchors:
             note.anchors = explicit_anchors

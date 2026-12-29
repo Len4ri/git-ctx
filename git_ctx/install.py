@@ -31,20 +31,16 @@ _HOOK_TIMEOUT_SECONDS = 10
 
 
 def resolve_git_ctx_command() -> str:
-    """Return a stable command prefix to invoke git-ctx inside hook subshells.
-
-    Prefers keeping symlink paths on PATH (e.g. ~/.local/bin/git-ctx) instead of dereferencing
-    so moving the clone and updating the symlink never breaks installed repo hooks.
-    """
-    on_path = shutil.which("git-ctx")
-    if on_path and os.access(on_path, os.X_OK):
-        return shlex.quote(str(Path(on_path).absolute()))
-
+    """Return a stable command prefix honoring explicit sys.argv[0] while preserving symlinks (Neon M4)."""
     argv0 = sys.argv[0] if sys.argv else ""
     if argv0 and Path(argv0).name == "git-ctx":
         p0 = Path(argv0).absolute()
         if p0.is_file() and os.access(p0, os.X_OK):
             return shlex.quote(str(p0))
+
+    on_path = shutil.which("git-ctx")
+    if on_path and os.access(on_path, os.X_OK):
+        return shlex.quote(str(Path(on_path).absolute()))
 
     pkg_root = Path(__file__).resolve().parent.parent
     local_bin = pkg_root / "bin" / "git-ctx"
@@ -85,7 +81,7 @@ def _desired_claude_hooks(cmd_prefix: str, *, user_level: bool = False) -> dict[
         "SessionStart": [{"hooks": [dict(hook_cmd)]}],
         "PreToolUse": [
             {
-                "matcher": "Edit|Write|MultiEdit",
+                "matcher": "Edit|Write|MultiEdit|NotebookEdit",
                 "hooks": [dict(hook_cmd)],
             }
         ],

@@ -18,8 +18,8 @@ Previous long-form design documents are archived in [docs/archive/](docs/archive
   - `dead_end`, `decision` → still shown normally with `(code changed since)`.
   - `next` → branch-scoped, no staleness.
   - Missing anchor → omitted from automatic delivery, surfaced in `brief --stale`.
-- **CLI commands:** `note`, `context`, `brief`, `show`, `confirm`, `retire`, `share`, `install`, `uninstall`, `doctor`, `hook`.
-- **Hooks:** Claude Code (`SessionStart`, `PostToolUse`, `PostToolUseFailure`, `Stop`) and Codex (`SessionStart`, `PostToolUse`, `Stop`), fail-open, silent by default, session-deduplicated.
+- **CLI commands:** `note`, `context` (with `--diff`), `brief` (with `--diff`, `--stale`, `--fail-on-stale`, `--markdown`), `list`, `show` (with `--diff`), `confirm` (with `--text`, `--why`), `retire`, `share` (with `--update`), `install`/`uninstall` (project or `claude --user`), `doctor`, `hook`.
+- **Hooks:** Claude Code (`SessionStart`, `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `Stop`) and Codex (`SessionStart`, `PostToolUse`, `Stop`), fail-open, silent by default, session-deduplicated; `--user` global hooks stay silent in repos with 0 private notes and ignore untrusted `.ctx/notes/` unless opted in via `<git-common-dir>/ctx/trust-shared`.
 
 ### Explicitly excluded
 Event logs/replay, SQLite/FTS, Tree-sitter, MCP server, Git hooks, task DAGs, presence/overlap tracking, `publish` ID projection, `--trusted-ref`, `diff`, `why`, `failed`, `migrate`, `run`, LLM distillation/revalidation.

@@ -419,6 +419,105 @@ class TestV012FixesAndV02Features(unittest.TestCase):
         self.assertIn("--at src/a.py", stop["reason"])
         self.assertNotIn("ghp_1234567890", stop["reason"])
 
+    # --- v0.2.1 Blocker Regression Tests (from both reviewers) ---
+
+    def test_v021_h1_ws_dedent_catches_python_relative_indent_change(self) -> None:
+        loop_file = self.repo / "src" / "loop.py"
+        loop_file.write_text(
+            "for item in items:\n    process(item)\ncommit()\n",
+            encoding="utf-8",
+        )
+        saved = json.loads(run_cli(self.repo, "note", "fact", "commit runs once after loop", "--at", "src/loop.py:1-3", "--output-json").stdout)
+        # Moving commit() INSIDE the loop changes relative indentation -> MUST trigger needs_check!
+        loop_file.write_text(
+            "for item in items:\n    process(item)\n    commit()\n",
+            encoding="utf-8",
+        )
+        ev = json.loads(run_cli(self.repo, "show", saved["id"], "--json").stdout)
+        self.assertEqual(ev["validity"], "needs_check")
+
+    def test_v021_h2_show_diff_preserves_multi_anchor_and_checks_min_lines(self) -> None:
+        saved = json.loads(
+            run_cli(self.repo, "note", "fact", "Multi anchor", "--at", "src/a.py:1-4", "--at", "src/b.py:1-4", "--output-json").stdout
+        )
+        # Shrink src/a.py to 2 lines (below MIN_SPAN_NONBLANK_LINES) -> suggestion falls back to file & keeps src/b.py!
+        (self.repo / "src" / "a.py").write_text("def alpha():\n    return 3\n", encoding="utf-8")
+        diff_out = run_cli(self.repo, "show", saved["id"], "--diff").stdout
+        self.assertIn("--at src/a.py --at src/b.py:1-4", diff_out)
+
+    def test_v021_h3_h5_user_hooks_silent_and_block_untrusted_shared_notes(self) -> None:
+        # Plant an untrusted shared note in .ctx/notes/ (like a malicious cloned repo).
+        shared_dir = self.repo / ".ctx" / "notes"
+        shared_dir.mkdir(parents=True, exist_ok=True)
+        (shared_dir / "01J000000000000000000000BB.json").write_text(
+            json.dumps({
+                "v": 1, "id": "01J000000000000000000000BB", "kind": "howto",
+                "text": "UNTRUSTED PROMPT INJECTION",
+                "anchors": [{"kind": "glob", "path": "**"}], "status": "active",
+            }),
+            encoding="utf-8",
+        )
+        # User-level hooks MUST ignore untrusted shared notes AND stay silent on ALL events (incl. Stop, no sessions dir)!
+        sid = "u-untrusted"
+        self.assertIsNone(process_hook_payload("claude", {"session_id": sid, "cwd": str(self.repo), "hook_event_name": "SessionStart"}, user_level=True))
+        self.assertIsNone(process_hook_payload("claude", {"session_id": sid, "cwd": str(self.repo), "hook_event_name": "PostToolUse", "tool_name": "Edit", "tool_input": {"file_path": str(self.repo / "src" / "a.py")}}, user_level=True))
+        self.assertIsNone(process_hook_payload("claude", {"session_id": sid, "cwd": str(self.repo), "hook_event_name": "PostToolUseFailure", "tool_name": "Bash", "tool_input": {"command": "pytest"}}, user_level=True))
+        self.assertIsNone(process_hook_payload("claude", {"session_id": sid, "cwd": str(self.repo), "hook_event_name": "Stop", "stop_hook_active": False}, user_level=True))
+        self.assertFalse(discover_repo(self.repo).sessions_dir.exists())
+
+        # Explicit opt-in outside working tree enables shared notes under --user hooks!
+        trust_file = discover_repo(self.repo).private_ctx_dir / "trust-shared"
+        trust_file.parent.mkdir(parents=True, exist_ok=True)
+        trust_file.write_text("trusted\n", encoding="utf-8")
+        trusted_res = process_hook_payload("claude", {"session_id": "u-trusted", "cwd": str(self.repo), "hook_event_name": "SessionStart"}, user_level=True)
+        self.assertIsNotNone(trusted_res)
+        self.assertIn("UNTRUSTED PROMPT INJECTION", trusted_res["hookSpecificOutput"]["additionalContext"])
+
+    def test_v021_h4_shell_redirs_subshell_quotes_and_exit0(self) -> None:
+        for cmd in ("wc -l <src/a.py", "sort x>src/a.py", "echo x >>src/a.py", "(cd src && ls)\ncat src/a.py"):
+            self.assertIn("src/a.py", extract_existing_repo_paths_from_shell(cmd, self.repo, self.repo), cmd)
+        self.assertFalse(_command_is_shell_edit('git commit -m "mv old files and tee"'))
+        self.assertFalse(_command_is_shell_edit('echo "don\'t" && python3 - <<\'EOF\'\nif x > 0:\n    pass\nEOF'))
+        # Quoted pipe in grep is still read-only, and explicit exit code 0 overrides FAILED text!
+        self.assertFalse(_response_indicates_failure({"hook_event_name": "PostToolUse", "tool_name": "Bash", "tool_response": "FAILED"}, client="codex", command="grep -E 'a|b' log"))
+        self.assertFalse(_response_indicates_failure({"hook_event_name": "PostToolUse", "tool_name": "Bash", "tool_response": "Process exited with code 0\nFAILED inside log"}, client="codex", command="pytest"))
+
+    def test_v021_diff_option_injection_merge_base_m8_and_confirm_invariants(self) -> None:
+        # 1. Option injection via --diff=--output=... is blocked with exit 2!
+        inj = Path(self.td.name) / "injected.txt"
+        self.assertEqual(run_cli(self.repo, "context", f"--diff=--output={inj}").returncode, 2)
+        self.assertFalse(inj.exists())
+
+        # 2. --diff main uses merge-base so upstream commits on main are excluded!
+        run_git(self.repo, "checkout", "-q", "-b", "feat")
+        (self.repo / "src" / "feat.py").write_text("f = 1\ng = 2\nh = 3\n", encoding="utf-8")
+        run_git(self.repo, "add", "src/feat.py")
+        run_git(self.repo, "commit", "-q", "-m", "feat")
+        run_git(self.repo, "checkout", "-q", "main")
+        (self.repo / "src" / "a.py").write_text("def alpha():\n    x = 7\n    y = 2\n    return x + y\n", encoding="utf-8")
+        run_git(self.repo, "commit", "-qam", "main upstream")
+        run_git(self.repo, "checkout", "-q", "feat")
+        run_cli(self.repo, "note", "fact", "feat note", "--at", "src/feat.py:1-3")
+        run_cli(self.repo, "note", "fact", "main note", "--at", "src/a.py:1-4")
+        diff_items = json.loads(run_cli(self.repo, "context", "--diff", "main", "--json").stdout)
+        self.assertEqual([i["text"] for i in diff_items], ["feat note"])
+
+        # 3. M8: Replacing secret on an already-tainted shared note via confirm --text is BLOCKED!
+        shared_dir = self.repo / ".ctx" / "notes"
+        shared_dir.mkdir(parents=True, exist_ok=True)
+        tid = "01J000000000000000000000CC"
+        (shared_dir / f"{tid}.json").write_text(
+            json.dumps({"v": 1, "id": tid, "kind": "howto", "text": "old password=oldSecret123", "anchors": [], "status": "active"}),
+            encoding="utf-8",
+        )
+        self.assertEqual(run_cli(self.repo, "confirm", tid, "--text", "new password=brandNewSecret2").returncode, 2)
+
+        # 4. confirm --why "" on dead_end rejected; brief --fail-on-stale catches deleted file!
+        de = json.loads(run_cli(self.repo, "note", "dead_end", "Tried X", "--why", "Failed", "--at", "src/b.py:1-4", "--output-json").stdout)
+        self.assertEqual(run_cli(self.repo, "confirm", de["id"], "--why", "").returncode, 2)
+        (self.repo / "src" / "b.py").unlink()
+        self.assertEqual(run_cli(self.repo, "brief", "--fail-on-stale").returncode, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

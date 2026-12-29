@@ -320,17 +320,30 @@ def _write_cache_best_effort(
         pass
 
 
-def load_all_notes(repo: RepoInfo, target_paths: list[str] | None = None, use_cache: bool = True) -> LoadResult:
-    """Load private and shared notes, using a per-worktree cache inside <common-dir>/ctx/cache/."""
-    shared_safe = True
+def load_all_notes(
+    repo: RepoInfo,
+    target_paths: list[str] | None = None,
+    use_cache: bool = True,
+    *,
+    include_shared: bool = True,
+) -> LoadResult:
+    """Load private (and optionally shared) notes using a per-worktree cache inside <common-dir>/ctx/cache/.
+
+    `include_shared=False` is used by `--user` global hooks unless the repo has been explicitly
+    opted-in, preventing untrusted cloned `.ctx/notes/` from injecting context automatically (H5).
+    """
+    shared_safe = include_shared
     shared_dir_warning: str | None = None
-    try:
-        assert_safe_shared_dir(repo, for_write=False)
-    except CtxError as exc:
-        shared_safe = False
-        shared_dir_warning = str(exc)
+    if include_shared:
+        try:
+            assert_safe_shared_dir(repo, for_write=False)
+        except CtxError as exc:
+            shared_safe = False
+            shared_dir_warning = str(exc)
 
     mhash, has_any = _manifest_hash(repo, include_shared=shared_safe)
+    if not include_shared:
+        mhash = "priv:" + mhash
 
     cpath = repo.cache_file
     if use_cache and has_any and cpath.is_file():
@@ -344,13 +357,19 @@ def load_all_notes(repo: RepoInfo, target_paths: list[str] | None = None, use_ca
                     cand_indices: set[int] = set(cached.get("globs", []))
                     for tp in target_paths:
                         cand_indices.update(by_path.get(tp, ()))
-                    # Include notes whose original file is missing (for rename/move detection), using safe_repo_file!
+                    # Paths in content_paths were already validated with safe_repo_file on cache write;
+                    # use cheap lexical guard + os.path.isfile on the hot path (Opus M1).
+                    root_str = str(repo.root)
                     for cpath_rel, idxs in cached.get("content_paths", {}).items():
-                        try:
-                            full = safe_repo_file(repo.root, cpath_rel)
-                        except ValidationError:
+                        if (
+                            not cpath_rel
+                            or cpath_rel.startswith("/")
+                            or cpath_rel == ".git"
+                            or cpath_rel.startswith(".git/")
+                            or ".." in cpath_rel.split("/")
+                        ):
                             continue
-                        if not full.is_file():
+                        if not os.path.isfile(os.path.join(root_str, cpath_rel)):
                             cand_indices.update(idxs)
                     selected = [raw_items[i] for i in sorted(cand_indices)]
                 else:
@@ -376,7 +395,6 @@ def load_all_notes(repo: RepoInfo, target_paths: list[str] | None = None, use_ca
     shared = _load_dir(repo.shared_notes_dir, "shared", warnings) if shared_safe else []
     private = _load_dir(repo.private_notes_dir, "private", warnings)
 
-    # Dedupe by ID: retirement wins, then newest updated_at, then shared copy.
     by_id: dict[str, StoredNote] = {}
     for item in shared:
         by_id[item.note.id] = item
@@ -394,6 +412,11 @@ def load_all_notes(repo: RepoInfo, target_paths: list[str] | None = None, use_ca
     if use_cache and has_any:
         _write_cache_best_effort(repo, mhash, notes, [w for w in warnings if w != shared_dir_warning])
     return LoadResult(notes=notes, warnings=warnings)
+
+
+def repo_trusts_shared_notes(repo: RepoInfo) -> bool:
+    """Return True iff the user explicitly opted this clone in to shared notes under --user hooks."""
+    return (repo.private_ctx_dir / "trust-shared").is_file()
 
 
 def save_note(repo: RepoInfo, note: Note, visibility: str = "private") -> Path:
@@ -484,19 +507,33 @@ def mutate_note(
         if stored.visibility == "shared" or has_shared:
             assert_safe_shared_dir(repo, for_write=True)
 
-        old_hits = set(scan_note_secrets(stored.note))
+        old_text = stored.note.text
+        old_why = stored.note.why
+        old_anchors = [a.to_dict() for a in stored.note.anchors]
         mutator(stored)
 
-        # Only block secrets newly introduced by this mutation; on retire, only scan retired_reason
-        # so an already-tainted shared note can ALWAYS be retired (M-a / Neon H1).
+        # Scan every field changed by this mutation and block on ANY secret hit (Opus M8 / security).
+        # On retire, only scan retired_reason so an already-tainted shared note can ALWAYS be retired.
         if stored.visibility == "shared" or has_shared:
+            hits_to_block: list[str] = []
             if is_retire:
-                new_hits = scan_secrets(stored.note.retired_reason or "", include_assignments=True)
+                hits_to_block = scan_secrets(stored.note.retired_reason or "", include_assignments=True)
             else:
-                new_hits = [h for h in scan_note_secrets(stored.note) if h not in old_hits]
-            if new_hits:
+                changed_authored: list[str] = []
+                if stored.note.text != old_text:
+                    changed_authored.append(stored.note.text)
+                if stored.note.why != old_why and stored.note.why:
+                    changed_authored.append(stored.note.why)
+                if changed_authored:
+                    hits_to_block.extend(scan_secrets("\n".join(changed_authored), include_assignments=True))
+                if [a.to_dict() for a in stored.note.anchors] != old_anchors:
+                    anchor_parts = [p for a in stored.note.anchors for p in (a.path, a.label or "") if p]
+                    for h in scan_secrets("\n".join(anchor_parts), include_assignments=False):
+                        if h not in hits_to_block:
+                            hits_to_block.append(h)
+            if hits_to_block:
                 raise ValidationError(
-                    f"refusing to write possible secret into shared note {stored.note.id} ({', '.join(new_hits)})",
+                    f"refusing to write possible secret into shared note {stored.note.id} ({', '.join(hits_to_block)})",
                 )
 
         stored.note.updated_at = utc_now_iso()
