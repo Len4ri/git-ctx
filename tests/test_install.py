@@ -72,7 +72,7 @@ class TestInstallAndDoctor(unittest.TestCase):
         proc = run_cli(self.repo, "doctor")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("[OK]   Private store writable", proc.stdout)
-        self.assertIn("Claude Code hooks", proc.stdout)
+        self.assertIn("Claude Code project hooks", proc.stdout)
 
 
 if __name__ == "__main__":

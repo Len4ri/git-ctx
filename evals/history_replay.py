@@ -69,7 +69,11 @@ def run_replay(
     max_lines: int = 18,
     seed: int = 42,
 ) -> dict:
-    commits = [c.strip() for c in _git(repo, "rev-list", "--first-parent", "HEAD").splitlines() if c.strip()]
+    commits = [
+        c.strip()
+        for c in _git(repo, "rev-list", "--first-parent", "-n", str(max(horizons) + 1), "HEAD").splitlines()
+        if c.strip()
+    ]
     if len(commits) < 2:
         raise RuntimeError(f"repository {repo} needs at least 2 commits (found {len(commits)})")
 
@@ -102,11 +106,16 @@ def run_replay(
             chunk = lines[start_idx : start_idx + win]
             if sum(1 for l in chunk if l.strip()) < MIN_SPAN_NONBLANK_LINES:
                 continue
+            ws_chunk = [l.strip() for l in chunk]
             span = Span(
                 lines=win,
                 start_hint=start_idx + 1,
                 sha256=_sha256_text("\n".join(chunk)),
                 head=_line_head_hash(chunk[0]),
+                tail=_line_head_hash(chunk[-1]),
+                ws_sha256=_sha256_text("\n".join(ws_chunk)),
+                ws_head=_line_head_hash(ws_chunk[0]),
+                ws_tail=_line_head_hash(ws_chunk[-1]),
             )
             samples.append(
                 {

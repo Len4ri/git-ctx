@@ -1,4 +1,4 @@
-"""Anchor parsing, sliding-window line-span fingerprinting, linear glob matching, and kind-aware staleness."""
+"""Anchor parsing, whitespace-tolerant span fingerprinting, linear glob matching, Git renames, and kind-aware staleness."""
 
 from __future__ import annotations
 
@@ -15,13 +15,19 @@ from .model import (
     ValidationError,
     validate_glob_syntax,
 )
-from .repo import list_repo_files, normalize_glob, normalize_repo_path, safe_repo_file
+from .repo import (
+    find_git_renames_since,
+    list_repo_files,
+    normalize_glob,
+    normalize_repo_path,
+    safe_repo_file,
+)
 
 MIN_SPAN_NONBLANK_LINES = 3
 MAX_ANCHOR_FILE_BYTES = 2 * 1024 * 1024
+MAX_SPAN_SHA_CHECKS = 2000
 
 _SPAN_RE = re.compile(r"^(.+):(\d+)-(\d+)$")
-_GLOB_CHARS = frozenset("*?[")
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 
 
@@ -62,12 +68,7 @@ def _read_file_lines_status(path: Path) -> tuple[list[str] | None, str | None]:
     return split_lines_lf(text), None
 
 
-def _read_normalized_lines(path: Path) -> list[str] | None:
-    lines, _ = _read_file_lines_status(path)
-    return lines
-
-
-# --- Linear-time glob matcher (immune to catastrophic backtracking) ---
+# --- Linear-time glob matcher (immune to catastrophic backtracking, supports `\[` escapes) ---
 
 def _match_char_class(body: str, ch: str) -> bool:
     negated = False
@@ -100,7 +101,10 @@ def _tokenize_segment(seg: str) -> list[tuple[str, str]]:
     n = len(seg)
     while i < n:
         c = seg[i]
-        if c == "*":
+        if c == "\\" and i + 1 < n:
+            tokens.append(("lit", seg[i + 1]))
+            i += 2
+        elif c == "*":
             if not tokens or tokens[-1][0] != "*":
                 tokens.append(("*", ""))
             i += 1
@@ -128,8 +132,10 @@ def _tokenize_segment(seg: str) -> list[tuple[str, str]]:
 
 def _match_segment(pat_seg: str, text_seg: str) -> bool:
     """O(|pat| * |text|) single-segment glob matcher (no '/' crossing)."""
+    if pat_seg == text_seg:
+        return True
     tokens = _tokenize_segment(pat_seg)
-    m, n = len(tokens), len(text_seg)
+    n = len(text_seg)
     dp = [False] * (n + 1)
     dp[0] = True
     for kind, val in tokens:
@@ -152,11 +158,10 @@ def _match_segment(pat_seg: str, text_seg: str) -> bool:
 
 
 def glob_matches(pattern: str, rel_path: str) -> bool:
-    """O(S_pat * S_path) segment-based glob matcher supporting *, **, ?, and [...]."""
+    """O(S_pat * S_path) segment-based glob matcher supporting *, **, ?, [...], and \\[ escapes."""
     if validate_glob_syntax(pattern) is not None:
         return False
     raw_pat_segs = pattern.split("/")
-    # Collapse repeated '**' segments so '**/**/**' stays linear and compact.
     pat_segs: list[str] = []
     for seg in raw_pat_segs:
         norm_seg = "**" if seg and set(seg) == {"*"} and len(seg) >= 2 else seg
@@ -185,7 +190,7 @@ def glob_matches(pattern: str, rel_path: str) -> bool:
 
 
 class FileCache:
-    """Per-command cache of file lines, error status, whole-file digests, and line head hashes."""
+    """Per-command cache of file lines, error status, whole-file digests, line hashes, and Git renames."""
 
     def __init__(self, repo_root: Path) -> None:
         self.repo_root = repo_root
@@ -193,6 +198,8 @@ class FileCache:
         self._status: dict[str, str | None] = {}
         self._file_hash: dict[str, str | None] = {}
         self._head_hashes: dict[str, list[str] | None] = {}
+        self._ws_head_hashes: dict[str, list[str] | None] = {}
+        self._renames: dict[str, dict[str, str]] = {}
 
     def get_lines(self, rel_path: str) -> list[str] | None:
         if rel_path in self._lines:
@@ -235,6 +242,24 @@ class FileCache:
         self._head_hashes[rel_path] = hashes
         return hashes
 
+    def get_ws_head_hashes(self, rel_path: str) -> list[str] | None:
+        if rel_path in self._ws_head_hashes:
+            return self._ws_head_hashes[rel_path]
+        lines = self.get_lines(rel_path)
+        if lines is None:
+            self._ws_head_hashes[rel_path] = None
+            return None
+        hashes = [_line_head_hash(line.strip()) for line in lines]
+        self._ws_head_hashes[rel_path] = hashes
+        return hashes
+
+    def get_renames(self, commit: str | None) -> dict[str, str]:
+        if not commit:
+            return {}
+        if commit not in self._renames:
+            self._renames[commit] = find_git_renames_since(self.repo_root, commit)
+        return self._renames[commit]
+
 
 def _build_span_anchor(raw_path: str, start: int, end: int, spec: str, repo_root: Path, cwd: Path | None) -> Anchor:
     if start < 1 or end < start:
@@ -272,21 +297,43 @@ def _build_span_anchor(raw_path: str, start: int, end: int, spec: str, repo_root
             f"span '{spec}' is {len(span_lines)} lines (maximum is 500); anchor a smaller block or use a whole-file anchor",
             example=f'git ctx note fact "..." --at {rel_path}',
         )
+
     digest = _sha256_text("\n".join(span_lines))
     head = _line_head_hash(span_lines[0])
-    # Count occurrences of this exact span in the file so edits to duplicated blocks are detected (M-4).
+    tail = _line_head_hash(span_lines[-1])
+    ws_lines = [l.strip() for l in span_lines]
+    ws_digest = _sha256_text("\n".join(ws_lines))
+    ws_head = _line_head_hash(ws_lines[0])
+    ws_tail = _line_head_hash(ws_lines[-1])
+
     head_hashes = [_line_head_hash(l) for l in lines]
     occ = 0
     span_len = len(span_lines)
+    checks = 0
     for idx in range(len(lines) - span_len + 1):
-        if head_hashes[idx] == head and _sha256_text("\n".join(lines[idx : idx + span_len])) == digest:
-            occ += 1
+        if head_hashes[idx] == head and head_hashes[idx + span_len - 1] == tail:
+            checks += 1
+            if checks > MAX_SPAN_SHA_CHECKS:
+                break
+            if _sha256_text("\n".join(lines[idx : idx + span_len])) == digest:
+                occ += 1
+
     first_nonblank = next((line.strip() for line in span_lines if line.strip()), "")
     label = _CTRL_RE.sub("", first_nonblank)[:MAX_LABEL_LEN] or None
     return Anchor(
         kind="span",
         path=rel_path,
-        span=Span(lines=span_len, start_hint=start, sha256=digest, head=head, occurrences=max(1, occ)),
+        span=Span(
+            lines=span_len,
+            start_hint=start,
+            sha256=digest,
+            head=head,
+            tail=tail,
+            ws_sha256=ws_digest,
+            ws_head=ws_head,
+            ws_tail=ws_tail,
+            occurrences=max(1, occ),
+        ),
         label=label,
     )
 
@@ -318,12 +365,7 @@ def _literal_file_exists(raw_path: str, repo_root: Path, cwd: Path | None) -> bo
 
 
 def parse_and_build_anchor(spec: str, repo_root: Path, cwd: Path | None = None) -> Anchor:
-    """Parse CLI anchor shorthand and compute its fingerprint against working tree.
-
-    Checks literal file existence before glob detection so paths containing brackets
-    like `app/[id]/page.tsx:1-3` are anchored as real files/spans, and mistyped
-    bracketed paths fail cleanly instead of becoming dead globs (M1).
-    """
+    """Parse CLI anchor shorthand and compute its fingerprint against working tree."""
     if not spec or not spec.strip():
         raise ValidationError(
             "empty --at anchor",
@@ -331,7 +373,6 @@ def parse_and_build_anchor(spec: str, repo_root: Path, cwd: Path | None = None) 
         )
     spec = spec.strip()
 
-    # 1. Check literal span anchor FIRST (supports paths with `[id]` etc.).
     m = _SPAN_RE.match(spec)
     if m:
         raw_path, start, end = m.group(1), int(m.group(2)), int(m.group(3))
@@ -340,61 +381,156 @@ def parse_and_build_anchor(spec: str, repo_root: Path, cwd: Path | None = None) 
         if "*" not in raw_path and "?" not in raw_path:
             return _build_span_anchor(raw_path, start, end, spec, repo_root, cwd)
 
-    # 2. Check literal file anchor BEFORE glob detection (supports `app/[id]/page.tsx`).
     if _literal_file_exists(spec, repo_root, cwd):
         return build_file_anchor(spec, repo_root, cwd)
 
-    # 3. Glob anchor only when wildcards (`*` or `?`) are present; paths with only `[` fall through to missing-file error (M1).
     if "*" in spec or "?" in spec:
         return Anchor(kind="glob", path=normalize_glob(spec, repo_root=repo_root, cwd=cwd))
 
-    # 4. Standard whole-file anchor (emits clear file-missing / traversal error).
     return build_file_anchor(spec, repo_root, cwd)
 
 
-def find_span_in_lines(lines: list[str], span: Span, head_hashes: list[str] | None = None) -> int | None:
-    """Return 1-indexed start line if span bytes appear (with expected occurrences) in lines, else None."""
-    if len(lines) < span.lines or span.lines > 500:
-        return None
-    max_start = len(lines) - span.lines
-    hint_idx = span.start_hint - 1
+def _scan_windows(
+    lines: list[str],
+    span_len: int,
+    start_hint: int,
+    target_sha: str,
+    head: str | None,
+    tail: str | None,
+    occurrences: int,
+    line_hashes: list[str] | None,
+    strip_lines: bool,
+) -> int | None:
+    max_start = len(lines) - span_len
+    hint_idx = start_hint - 1
 
-    # Single-occurrence fast path: check original position first.
-    if span.occurrences <= 1 and 0 <= hint_idx <= max_start:
-        if _sha256_text("\n".join(lines[hint_idx : hint_idx + span.lines])) == span.sha256:
+    def _window_hash(idx: int) -> str:
+        chunk = lines[idx : idx + span_len]
+        if strip_lines:
+            return _sha256_text("\n".join(l.strip() for l in chunk))
+        return _sha256_text("\n".join(chunk))
+
+    if occurrences <= 1 and 0 <= hint_idx <= max_start:
+        if _window_hash(hint_idx) == target_sha:
             return hint_idx + 1
 
-    # Scan candidate windows; if head is missing on a large file, cap work to avoid DoS (M-9).
-    if not span.head and max_start > 5000:
+    if not head and max_start > 5000:
         return None
 
     matches: list[int] = []
+    checks = 0
     for idx in range(max_start + 1):
-        if span.occurrences <= 1 and idx == hint_idx:
+        if occurrences <= 1 and idx == hint_idx:
             continue
-        if span.head:
-            if head_hashes is not None:
-                if head_hashes[idx] != span.head:
+        if head:
+            if line_hashes is not None:
+                if line_hashes[idx] != head:
                     continue
-            elif _line_head_hash(lines[idx]) != span.head:
-                continue
-        if _sha256_text("\n".join(lines[idx : idx + span.lines])) == span.sha256:
+                if tail and line_hashes[idx + span_len - 1] != tail:
+                    continue
+            else:
+                first_l = lines[idx].strip() if strip_lines else lines[idx]
+                if _line_head_hash(first_l) != head:
+                    continue
+                if tail:
+                    last_l = lines[idx + span_len - 1].strip() if strip_lines else lines[idx + span_len - 1]
+                    if _line_head_hash(last_l) != tail:
+                        continue
+        checks += 1
+        if checks > MAX_SPAN_SHA_CHECKS:
+            return None
+        if _window_hash(idx) == target_sha:
             matches.append(idx + 1)
-            if span.occurrences <= 1:
+            if occurrences <= 1:
                 return idx + 1
-    if len(matches) < span.occurrences:
+
+    if len(matches) < occurrences:
         return None
-    # Prefer the match closest to start_hint.
-    return min(matches, key=lambda ln: abs(ln - span.start_hint))
+    return min(matches, key=lambda ln: abs(ln - start_hint))
+
+
+def find_span_in_lines(
+    lines: list[str],
+    span: Span,
+    head_hashes: list[str] | None = None,
+    ws_head_hashes: list[str] | None = None,
+) -> int | None:
+    """Return 1-indexed start line matching exact bytes, or falling back to indentation-stripped `ws_sha256`."""
+    if len(lines) < span.lines or span.lines > 500:
+        return None
+
+    exact = _scan_windows(
+        lines,
+        span.lines,
+        span.start_hint,
+        span.sha256,
+        span.head,
+        span.tail,
+        span.occurrences,
+        head_hashes,
+        strip_lines=False,
+    )
+    if exact is not None:
+        return exact
+
+    if span.ws_sha256:
+        return _scan_windows(
+            lines,
+            span.lines,
+            span.start_hint,
+            span.ws_sha256,
+            span.ws_head,
+            span.ws_tail,
+            span.occurrences,
+            ws_head_hashes,
+            strip_lines=True,
+        )
+    return None
 
 
 def find_span_in_file(rel_path: str, span: Span, cache: FileCache) -> int | None:
-    """Return 1-indexed start line if span bytes appear anywhere in file, else None."""
     lines = cache.get_lines(rel_path)
     if lines is None or len(lines) < span.lines:
         return None
     head_hashes = cache.get_head_hashes(rel_path) if span.head else None
-    return find_span_in_lines(lines, span, head_hashes=head_hashes)
+    ws_hashes = cache.get_ws_head_hashes(rel_path) if span.ws_sha256 else None
+    return find_span_in_lines(lines, span, head_hashes=head_hashes, ws_head_hashes=ws_hashes)
+
+
+def find_moved_anchor_in_repo(
+    repo_root: Path,
+    anchor: Anchor,
+    note_commit: str | None,
+    cache: FileCache,
+    max_files: int = 2000,
+) -> tuple[str, int | None, bool, bool] | None:
+    """Locate a renamed/moved anchor via Git rename detection first, then bounded span scan.
+
+    Returns (new_path, start_line_or_None, content_unchanged, scan_truncated) or None.
+    """
+    # 1. Git rename detection from note.commit (handles `git mv` for whole-file AND rename+edit for spans!).
+    renames = cache.get_renames(note_commit)
+    renamed_to = renames.get(anchor.path)
+    if renamed_to and cache.get_lines(renamed_to) is not None:
+        if anchor.kind == "span" and anchor.span is not None:
+            found_line = find_span_in_file(renamed_to, anchor.span, cache)
+            return renamed_to, found_line, (found_line is not None), False
+        if anchor.kind == "file":
+            unchanged = cache.get_file_hash(renamed_to) == anchor.sha256
+            return renamed_to, None, unchanged, False
+
+    # 2. Bounded content scan for untracked/uncommitted span moves.
+    if anchor.kind == "span" and anchor.span is not None:
+        files, truncated = list_repo_files(repo_root, limit=max_files)
+        for rel in files:
+            if rel == anchor.path:
+                continue
+            start = find_span_in_file(rel, anchor.span, cache)
+            if start is not None:
+                return rel, start, True, truncated
+        if truncated:
+            return None
+    return None
 
 
 def find_moved_span_in_repo(
@@ -404,8 +540,9 @@ def find_moved_span_in_repo(
     skip_path: str | None = None,
     max_files: int = 2000,
 ) -> tuple[str, int] | None:
-    """Bounded scan of repo files to locate a moved span when its original file is missing."""
-    for rel in list_repo_files(repo_root, limit=max_files):
+    """Compatibility helper for bounded span move search."""
+    files, _ = list_repo_files(repo_root, limit=max_files)
+    for rel in files:
         if rel == skip_path:
             continue
         start = find_span_in_file(rel, span, cache)
@@ -414,21 +551,32 @@ def find_moved_span_in_repo(
     return None
 
 
-def anchor_matches_path(anchor: Anchor, target_path: str, cache: FileCache) -> tuple[bool, int | None]:
+def anchor_matches_path(
+    anchor: Anchor,
+    target_path: str,
+    note_commit: str | None,
+    cache: FileCache,
+) -> tuple[bool, int | None, bool]:
     """Check if an anchor applies to target_path.
 
-    Returns (matches, moved_start_line_or_None).
+    Returns (matches, moved_start_line_or_None, is_renamed_match).
     """
     if anchor.kind == "glob":
-        return glob_matches(anchor.path, target_path), None
+        return glob_matches(anchor.path, target_path), None, False
     if anchor.path == target_path:
-        return True, None
-    if anchor.kind == "span" and anchor.span is not None:
-        if cache.get_lines(anchor.path) is None:
+        return True, None, False
+    # Check Git rename first (works for both whole-file `git mv` and span rename+edit!).
+    if cache.get_lines(anchor.path) is None:
+        renamed_to = cache.get_renames(note_commit).get(anchor.path)
+        if renamed_to == target_path:
+            if anchor.kind == "span" and anchor.span is not None:
+                return True, find_span_in_file(target_path, anchor.span, cache), True
+            return True, None, True
+        if anchor.kind == "span" and anchor.span is not None:
             found_line = find_span_in_file(target_path, anchor.span, cache)
             if found_line is not None:
-                return True, found_line
-    return False, None
+                return True, found_line, True
+    return False, None, False
 
 
 def evaluate_note(
@@ -447,17 +595,21 @@ def evaluate_note(
         )
 
     matched_paths: list[str] = []
-    moved_targets: list[tuple[int, str, str, int]] = []  # (anchor_idx, old_path, new_path, start_line)
+    moved_targets: list[tuple[int, str, str, int | None, bool]] = []  # (aidx, old, new, start_line, unchanged)
 
     if target_paths is not None:
         for tpath in target_paths:
             for aidx, anchor in enumerate(note.anchors):
-                matched, moved_line = anchor_matches_path(anchor, tpath, cache)
+                matched, moved_line, is_renamed = anchor_matches_path(anchor, tpath, note.commit, cache)
                 if matched:
                     if tpath not in matched_paths:
                         matched_paths.append(tpath)
-                    if moved_line is not None:
-                        moved_targets.append((aidx, anchor.path, tpath, moved_line))
+                    if is_renamed:
+                        if anchor.kind == "span":
+                            unchanged = moved_line is not None
+                        else:
+                            unchanged = cache.get_file_hash(tpath) == anchor.sha256
+                        moved_targets.append((aidx, anchor.path, tpath, moved_line, unchanged))
         if not matched_paths:
             return EvaluatedNote(
                 note=note,
@@ -489,13 +641,34 @@ def evaluate_note(
     resolved_lines: dict[int, int] = {}
     unchanged_count = 0
 
+    moved_indices = {t[0] for t in moved_targets}
+
     for idx, anchor in content_anchors:
+        if idx in moved_indices:
+            # Handled via moved_targets below; check if content also changed on rename+edit.
+            t_entry = next(t for t in moved_targets if t[0] == idx)
+            if not t_entry[4]:
+                changed_paths.append(f"{anchor.path} -> {t_entry[2]}")
+            else:
+                unchanged_count += 1
+            continue
+
         if anchor.kind == "span" and anchor.span is not None:
             if cache.get_lines(anchor.path) is None:
                 if cache.get_error(anchor.path) == "too_large":
                     too_large_paths.append(anchor.path)
                 else:
-                    missing_paths.append(anchor.path)
+                    # Try Git rename detection even when target_paths is None (brief / show).
+                    renamed_to = cache.get_renames(note.commit).get(anchor.path)
+                    if renamed_to and cache.get_lines(renamed_to) is not None:
+                        found_line = find_span_in_file(renamed_to, anchor.span, cache)
+                        moved_targets.append((idx, anchor.path, renamed_to, found_line, found_line is not None))
+                        if found_line is None:
+                            changed_paths.append(f"{anchor.path} -> {renamed_to}")
+                        else:
+                            unchanged_count += 1
+                    else:
+                        missing_paths.append(anchor.path)
             else:
                 found_start = find_span_in_file(anchor.path, anchor.span, cache)
                 if found_start is not None:
@@ -509,34 +682,34 @@ def evaluate_note(
                 if cache.get_error(anchor.path) == "too_large":
                     too_large_paths.append(anchor.path)
                 else:
-                    missing_paths.append(anchor.path)
+                    renamed_to = cache.get_renames(note.commit).get(anchor.path)
+                    if renamed_to and cache.get_lines(renamed_to) is not None:
+                        unchanged = cache.get_file_hash(renamed_to) == anchor.sha256
+                        moved_targets.append((idx, anchor.path, renamed_to, None, unchanged))
+                        if not unchanged:
+                            changed_paths.append(f"{anchor.path} -> {renamed_to}")
+                        else:
+                            unchanged_count += 1
+                    else:
+                        missing_paths.append(anchor.path)
             elif current_hash == anchor.sha256:
                 unchanged_count += 1
             else:
                 changed_paths.append(anchor.path)
 
-    if moved_targets:
-        aidx, old_p, new_p, start_line = moved_targets[0]
-        return EvaluatedNote(
-            note=note,
-            visibility=visibility,
-            validity="moved",
-            reason=f"moved from {old_p}",
-            moved_to=new_p,
-            moved_start_line=start_line,
-            moved_anchor_index=aidx,
-            matched_paths=matched_paths,
-            resolved_lines=resolved_lines,
-        )
-
+    # Prioritize changed_paths BEFORE moved_targets so changed code is NEVER masked as merely moved!
     if changed_paths:
         paths_str = ", ".join(dict.fromkeys(changed_paths))
+        first_move = moved_targets[0] if moved_targets else None
         if note.kind in ("fact", "howto"):
             return EvaluatedNote(
                 note=note,
                 visibility=visibility,
                 validity="needs_check",
                 reason=f"code changed in {paths_str}",
+                moved_to=first_move[2] if first_move else None,
+                moved_start_line=first_move[3] if first_move else None,
+                moved_anchor_index=first_move[0] if first_move else None,
                 matched_paths=matched_paths,
                 resolved_lines=resolved_lines,
             )
@@ -545,6 +718,23 @@ def evaluate_note(
             visibility=visibility,
             validity="code_changed",
             reason=f"code changed since ({paths_str})",
+            moved_to=first_move[2] if first_move else None,
+            moved_start_line=first_move[3] if first_move else None,
+            moved_anchor_index=first_move[0] if first_move else None,
+            matched_paths=matched_paths,
+            resolved_lines=resolved_lines,
+        )
+
+    if moved_targets:
+        aidx, old_p, new_p, start_line, _ = moved_targets[0]
+        return EvaluatedNote(
+            note=note,
+            visibility=visibility,
+            validity="moved",
+            reason=f"moved from {old_p}",
+            moved_to=new_p,
+            moved_start_line=start_line,
+            moved_anchor_index=aidx,
             matched_paths=matched_paths,
             resolved_lines=resolved_lines,
         )

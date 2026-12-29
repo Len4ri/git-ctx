@@ -1,4 +1,4 @@
-"""Fail-open Claude Code and Codex hook adapters."""
+"""Fail-open Claude Code and Codex hook adapters with PreToolUse, location ranking, and prefilled Stop."""
 
 from __future__ import annotations
 
@@ -10,26 +10,38 @@ from typing import Any
 
 from .anchor import FileCache
 from .model import ValidationError
-from .render import render_brief_text, render_context_text
+from .render import render_brief_text, render_context_text, sanitize_text
 from .repo import RepoInfo, discover_repo, normalize_repo_path
-from .select import filter_unshown, mark_shown, select_for_brief, select_for_paths
-from .store import SessionState, load_all_notes, prune_old_sessions, update_session_state
+from .select import filter_unshown, mark_shown, select_for_brief_with_meta, select_for_paths
+from .store import (
+    SessionState,
+    load_all_notes,
+    prune_old_sessions,
+    redact_secrets,
+    update_session_state,
+)
 
 _NOTE_CMD_RE = re.compile(r"\bgit(?:[- ]ctx)\s+note\b")
 _PATCH_FILE_RE = re.compile(r"^\*\*\*\s+(?:Update File|Add File|Delete File|Move to):\s+(.+?)\s*$", re.MULTILINE)
 _LINE_SUFFIX_RE = re.compile(r"^(.+?):\d+(?:-\d+)?$")
-# Match actual shell write operations, ignoring `->`, `> /dev/null`, and quoted `awk`/`grep` comparisons (M-3).
-_SHELL_INPLACE_EDIT_RE = re.compile(r"\b(?:sed\s+-[a-zA-Z]*i|perl\s+-[a-zA-Z]*i|tee\b|apply_patch\b)")
+_SHELL_INPLACE_EDIT_RE = re.compile(r"\b(?:sed\s+(?:-[a-zA-Z]*i|--in-place\b|-E\s+-[a-zA-Z]*i)|perl\s+-[a-zA-Z]*i|tee\b|mv\b|apply_patch\b)")
 _READONLY_CMD_RE = re.compile(r"^\s*(?:grep|egrep|fgrep|rg|ag|cat|head|tail|less|more|sed\s+-n|awk|git\s+(?:log|show|diff|grep|status))\b")
+_EXPLICIT_EXIT_FAIL_RE = re.compile(r"(?m)(?:^Process exited with code [1-9]\d*|^Exit code:?\s*[1-9]\d*|^exited with status [1-9]\d*)")
 _STR_FAILURE_RE = re.compile(
     r"(?m)(?:^Process exited with code [1-9]\d*|^Exit code:?\s*[1-9]\d*|^exited with status [1-9]\d*|"
     r"^Command failed|^Traceback \(most recent call last\):|^FAILED\b)"
 )
+_COMPOUND_OP_RE = re.compile(r"(?:&&|\|\||\||&|;|\n)")
+_HEREDOC_START_RE = re.compile(r"(?<!<)<<-?(?!<)\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1")
+_QUOTED_STR_RE = re.compile(r"'[^']*'|\"(?:\\.|[^\"\\])*\"")
 
 _CLAUDE_READ_TOOLS = frozenset({"Read"})
 _CLAUDE_EDIT_TOOLS = frozenset({"Edit", "Write", "MultiEdit", "NotebookEdit"})
 _SHELL_TOOLS = frozenset({"Bash", "shell", "shell_command", "exec_command"})
 _MAX_HOOK_LOG_BYTES = 256 * 1024
+_MAX_SHELL_SCAN_CHARS = 8192
+_MAX_SHELL_TOKENS = 200
+_MAX_GLOB_VISITED = 200
 
 
 def _log_hook_error(cwd: Path | None, exc: BaseException) -> None:
@@ -64,12 +76,21 @@ def _extract_claude_paths(tool_input: Any) -> list[str]:
     return paths
 
 
-def _extract_patch_paths(tool_input: Any) -> list[str]:
-    """Extract target file paths from apply_patch payloads.
+def _extract_read_focus_range(tool_input: Any) -> tuple[int, int] | None:
+    """Extract (start_line, end_line) from Claude Read's optional offset/limit parameters."""
+    if not isinstance(tool_input, dict):
+        return None
+    offset = tool_input.get("offset")
+    limit = tool_input.get("limit")
+    if isinstance(offset, int) and not isinstance(offset, bool) and offset >= 1:
+        span = limit if (isinstance(limit, int) and not isinstance(limit, bool) and limit >= 1) else 200
+        return (offset, offset + span - 1)
+    if isinstance(limit, int) and not isinstance(limit, bool) and limit >= 1:
+        return (1, limit)
+    return None
 
-    Supports Codex 0.180 (`tool_input.command`), plus `input`, `patch`, `diff`, `content`,
-    or raw string payloads, including `*** Move to:` rename targets.
-    """
+
+def _extract_patch_paths(tool_input: Any) -> list[str]:
     text = ""
     if isinstance(tool_input, str):
         text = tool_input
@@ -102,44 +123,64 @@ def _extract_shell_command(tool_input: Any) -> str:
     return ""
 
 
-_MAX_SHELL_SCAN_CHARS = 8192
-_MAX_SHELL_TOKENS = 200
-_COMPOUND_OP_RE = re.compile(r"(?:&&|\|\||;|\n)")
-_HEREDOC_START_RE = re.compile(r"<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1")
+def _unwrap_shell_wrapper(command: str) -> str:
+    """Unwrap `bash -lc '...'` / `sh -c "..."` BEFORE heredoc stripping (Opus H1)."""
+    m = re.match(r"^\s*(?:/usr/bin/|/bin/)?(?:ba|z)?sh\s+-[a-zA-Z]*c\s+(['\"])(.*)\1\s*$", command, re.DOTALL)
+    return m.group(2) if m else command
 
 
 def _strip_heredocs(command: str) -> str:
-    """Drop heredoc bodies so large inline files/scripts don't waste hook time (M4)."""
+    """Drop heredoc bodies ONLY when a matching terminator line exists; ignore `<<<` and quoted `<<`."""
     if "<<" not in command:
         return command[:_MAX_SHELL_SCAN_CHARS]
     lines = command.split("\n")
     out: list[str] = []
-    delim: str | None = None
+    i = 0
     total = 0
-    for line in lines:
-        if delim is not None:
-            if line.strip() == delim:
-                delim = None
-            continue
-        m = _HEREDOC_START_RE.search(line)
-        if m:
-            delim = m.group(2)
+    while i < len(lines):
+        line = lines[i]
         out.append(line)
         total += len(line) + 1
+        # Detect heredoc operator only outside quoted strings and never for `<<<`.
+        unquoted_line = _QUOTED_STR_RE.sub(" ", line)
+        # Re-check delimiters on the original line for `<<'EOF'` while ignoring quoted `<<` inside `'1 << n'`.
+        m = None
+        if "<<" in unquoted_line:
+            m = _HEREDOC_START_RE.search(line)
+            if m and m.start() < len(line):
+                # Ensure the matched `<<` wasn't inside a single/double quoted string before it.
+                prefix = line[: m.start()]
+                if prefix.count("'") % 2 == 1 or prefix.count('"') % 2 == 1:
+                    m = None
+        if m:
+            delim = m.group(2)
+            # Only strip if a genuine terminator line actually exists later in the command!
+            term_idx: int | None = None
+            for j in range(i + 1, len(lines)):
+                if lines[j].strip() == delim:
+                    term_idx = j
+                    break
+            if term_idx is not None:
+                i = term_idx + 1
+                if total >= _MAX_SHELL_SCAN_CHARS:
+                    break
+                continue
+        i += 1
         if total >= _MAX_SHELL_SCAN_CHARS:
             break
     return "\n".join(out)[:_MAX_SHELL_SCAN_CHARS]
 
 
 def _is_pure_readonly_command(command: str) -> bool:
-    """True only if command is a single read-only command with no compound chains (L2)."""
     return bool(_READONLY_CMD_RE.search(command)) and not bool(_COMPOUND_OP_RE.search(command))
+
+
 def _command_is_shell_edit(command: str) -> bool:
-    """Detect genuine file-mutating shell commands without false-triggering on `grep '->'`, `> /dev/null`, or `awk '$1 > 5'`."""
-    if _SHELL_INPLACE_EDIT_RE.search(command):
+    """Detect file-mutating shell commands on heredoc-stripped input."""
+    stripped = _strip_heredocs(_unwrap_shell_wrapper(command))
+    if _SHELL_INPLACE_EDIT_RE.search(stripped):
         return True
-    # Strip single/double quoted literals before checking for unquoted file redirections (`>` / `>>`).
-    unquoted = re.sub(r"'[^']*'|\"(?:\\.|[^\"\\])*\"", " ", command)
+    unquoted = _QUOTED_STR_RE.sub(" ", stripped)
     for m in re.finditer(r"(?<![0-9<>=!-])>{1,2}\s*([^\s;&|]+)", unquoted):
         target = m.group(1)
         if target in ("/dev/null", "&1", "&2"):
@@ -148,8 +189,9 @@ def _command_is_shell_edit(command: str) -> bool:
     return False
 
 
-def _response_indicates_failure(payload: dict[str, Any], command: str = "") -> bool:
-    if payload.get("hook_event_name") == "PostToolUseFailure":
+def _response_indicates_failure(payload: dict[str, Any], *, client: str = "", command: str = "") -> bool:
+    event = payload.get("hook_event_name")
+    if event == "PostToolUseFailure":
         return True
     if payload.get("is_error") is True or payload.get("error"):
         return True
@@ -157,6 +199,7 @@ def _response_indicates_failure(payload: dict[str, Any], command: str = "") -> b
         val = payload.get(key)
         if isinstance(val, int) and val != 0:
             return True
+
     resp = payload.get("tool_response")
     if isinstance(resp, dict):
         for key in ("exit_code", "exitCode", "returncode", "code"):
@@ -165,66 +208,142 @@ def _response_indicates_failure(payload: dict[str, Any], command: str = "") -> b
                 return True
         if resp.get("is_error") is True or resp.get("interrupted") is True:
             return True
-        # Never apply string heuristics to `git ctx note` or pure read-only search commands (M-2, L2).
-        if _NOTE_CMD_RE.search(command) or _is_pure_readonly_command(command):
+        # Claude Code fires PostToolUse ONLY on exit 0 (failures go to PostToolUseFailure);
+        # never scan Claude exit-0 stdout with string heuristics (Neon H3).
+        if client == "claude" and event == "PostToolUse":
             return False
-        for text_key in ("stderr", "stdout", "output"):
-            tval = resp.get(text_key)
-            if isinstance(tval, str) and _STR_FAILURE_RE.search(tval):
-                return True
+        text_blobs = [resp.get(k) for k in ("stderr", "stdout", "output") if isinstance(resp.get(k), str)]
+        combined = "\n".join(text_blobs)
     elif isinstance(resp, str) and resp:
-        if _NOTE_CMD_RE.search(command) or _is_pure_readonly_command(command):
+        if client == "claude" and event == "PostToolUse":
             return False
-        if _STR_FAILURE_RE.search(resp):
-            return True
-    return False
+        combined = resp
+    else:
+        return False
+
+    if not combined:
+        return False
+    # Always honor explicit non-zero exit code lines even on `git ctx note` (Opus M-e).
+    if _EXPLICIT_EXIT_FAIL_RE.search(combined):
+        return True
+    if _NOTE_CMD_RE.search(command) or _is_pure_readonly_command(command):
+        return False
+    return bool(_STR_FAILURE_RE.search(combined))
+
+
+def _tokenize_shell_preserving_quotes(command: str) -> list[tuple[str, bool]]:
+    """Return [(token, was_quoted), ...] splitting on shell ops and unquoted newlines without `#` eating paths."""
+    tokens: list[tuple[str, bool]] = []
+    buf: list[str] = []
+    quoted = False
+    in_single = False
+    in_double = False
+    escaped = False
+    i = 0
+    n = len(command)
+
+    def _flush() -> None:
+        nonlocal quoted
+        if buf:
+            tokens.append(("".join(buf), quoted))
+            buf.clear()
+            quoted = False
+
+    while i < n and len(tokens) < _MAX_SHELL_TOKENS * 2:
+        ch = command[i]
+        if escaped:
+            buf.append(ch)
+            escaped = False
+            i += 1
+            continue
+        if in_single:
+            if ch == "'":
+                in_single = False
+            else:
+                buf.append(ch)
+            i += 1
+            continue
+        if in_double:
+            if ch == "\\" and i + 1 < n:
+                buf.append(command[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+            else:
+                buf.append(ch)
+            i += 1
+            continue
+
+        # Outside quotes
+        if ch == "\\" and i + 1 < n:
+            escaped = True
+            i += 1
+            continue
+        if ch == "'":
+            in_single = True
+            quoted = True
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            quoted = True
+            i += 1
+            continue
+        # `#` starts a shell comment ONLY at token boundary (never mid-word like `c#d.py`).
+        if ch == "#" and not buf:
+            nl = command.find("\n", i)
+            if nl == -1:
+                break
+            tokens.append(("\n", False))
+            i = nl + 1
+            continue
+        if ch == "\n":
+            _flush()
+            tokens.append(("\n", False))
+            i += 1
+            continue
+        if ch in " \t\r":
+            _flush()
+            i += 1
+            continue
+        if ch in ("|", "&", ";", "(", ")"):
+            _flush()
+            if ch in ("|", "&") and i + 1 < n and command[i + 1] == ch:
+                tokens.append((ch + ch, False))
+                i += 2
+            else:
+                tokens.append((ch, False))
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+
+    _flush()
+    return tokens
 
 
 def _shell_tokens_with_cwd(command: str, initial_cwd: Path) -> list[tuple[str, Path]]:
-    """Split shell pipelines/chains (|, ;, &&, ||, unquoted newlines), unwrap `bash -lc '...'`, track `cd`."""
-    import shlex
+    """Split shell pipelines/chains/unquoted newlines/subshells, unwrap `bash -lc`, and track `cd`."""
+    unwrapped = _unwrap_shell_wrapper(command)
+    cleaned = _strip_heredocs(unwrapped)
+    raw_tokens = _tokenize_shell_preserving_quotes(cleaned)
 
-    command = _strip_heredocs(command)
-    m_wrap = re.match(r"^\s*(?:/usr/bin/|/bin/)?(?:ba|z)?sh\s+-[a-zA-Z]*c\s+(['\"])(.*)\1\s*$", command, re.DOTALL)
-    if m_wrap:
-        command = _strip_heredocs(m_wrap.group(2))
-
-    cur_cwd = initial_cwd
-    out: list[tuple[str, Path]] = []
-    try:
-        lex = shlex.shlex(command, posix=True, punctuation_chars=True)
-        lex.whitespace_split = True
-        lex.whitespace = " \t\r"
-        raw_tokens: list[str] = []
-        for tok in lex:
-            # Split unquoted tokens containing embedded newlines when shlex keeps them attached.
-            if "\n" in tok and not (tok.startswith("'") or tok.startswith('"')):
-                parts = tok.split("\n")
-                for idx, part in enumerate(parts):
-                    if part:
-                        raw_tokens.append(part)
-                    if idx < len(parts) - 1:
-                        raw_tokens.append("\n")
-            else:
-                raw_tokens.append(tok)
-            if len(raw_tokens) >= _MAX_SHELL_TOKENS * 2:
-                break
-    except ValueError:
-        raw_tokens = re.split(r"[ \t\r]+", command)[: _MAX_SHELL_TOKENS * 2]
-
-    segments: list[list[str]] = [[]]
-    for tok in raw_tokens:
-        if tok in ("|", "||", "&&", ";", "&", "\n"):
+    segments: list[list[tuple[str, bool]]] = [[]]
+    for tok, is_q in raw_tokens:
+        if not is_q and tok in ("|", "||", "&&", ";", "&", "\n", "(", ")"):
             if segments[-1]:
                 segments.append([])
         else:
-            segments[-1].append(tok)
+            segments[-1].append((tok, is_q))
 
+    cur_cwd = initial_cwd
+    out: list[tuple[str, Path]] = []
     for seg in segments:
         if not seg:
             continue
-        if seg[0] == "cd" and len(seg) >= 2:
-            target = seg[1]
+        if seg[0][0] == "cd" and len(seg) >= 2:
+            target = seg[1][0]
             if not any(len(part.encode("utf-8", errors="ignore")) > 255 for part in target.split("/")):
                 try:
                     cand = (cur_cwd / target).resolve() if not Path(target).is_absolute() else Path(target).resolve()
@@ -233,19 +352,38 @@ def _shell_tokens_with_cwd(command: str, initial_cwd: Path) -> list[tuple[str, P
                 except (OSError, ValueError):
                     pass
             continue
-        for tok in seg:
+        for tok, is_q in seg:
+            # Skip multi-line quoted strings (e.g. commit messages) so they don't trigger path delivery.
+            if is_q and "\n" in tok:
+                continue
             out.append((tok, cur_cwd))
             if len(out) >= _MAX_SHELL_TOKENS:
                 return out
     return out
 
 
-def extract_existing_repo_paths_from_shell(command: str, repo_root: Path, cwd: Path) -> list[str]:
-    """Best-effort extraction of existing repository file paths mentioned in a shell command.
+def _bounded_glob_files(base_dir: Path, pattern: str, max_matches: int = 5, max_visited: int = _MAX_GLOB_VISITED) -> list[Path]:
+    """Expand a non-recursive glob with a hard cap on visited filesystem entries (Opus M4/Low)."""
+    if "**" in pattern or pattern.count("*") + pattern.count("?") > 4:
+        return []
+    matches: list[Path] = []
+    visited = 0
+    try:
+        for cand in base_dir.glob(pattern):
+            visited += 1
+            if visited > max_visited:
+                break
+            if cand.is_file():
+                matches.append(cand)
+                if len(matches) >= max_matches:
+                    break
+    except (OSError, ValueError):
+        return []
+    return matches
 
-    Handles pipes, chains, unquoted newlines, `cd <dir>`, `bash -lc '...'`, non-recursive globs,
-    strips heredoc bodies, caps tokens at 200, and skips `**` globs to keep hooks fast (M4, M5).
-    """
+
+def extract_existing_repo_paths_from_shell(command: str, repo_root: Path, cwd: Path) -> list[str]:
+    """Best-effort extraction of existing repository file paths mentioned in a shell command."""
     if not command or not command.strip():
         return []
 
@@ -270,23 +408,15 @@ def extract_existing_repo_paths_from_shell(command: str, repo_root: Path, cwd: P
         if not tok or tok in (".", "..", "/"):
             continue
 
-        # Expand strictly non-recursive globs (skip `**` so large trees are never walked, M4).
         if ("*" in tok or "?" in tok) and not tok.startswith("/"):
-            if "**" in tok:
-                continue
-            try:
-                count = 0
-                for match in seg_cwd.glob(tok):
-                    if match.is_file():
-                        rel = normalize_repo_path(repo_root, str(match), cwd=seg_cwd)
-                        if rel not in seen:
-                            seen.add(rel)
-                            found.append(rel)
-                        count += 1
-                        if count >= 5:
-                            break
-            except (ValidationError, OSError, ValueError):
-                pass
+            for match in _bounded_glob_files(seg_cwd, tok):
+                try:
+                    rel = normalize_repo_path(repo_root, str(match), cwd=seg_cwd)
+                    if rel not in seen:
+                        seen.add(rel)
+                        found.append(rel)
+                except (ValidationError, OSError, ValueError):
+                    continue
             continue
 
         try:
@@ -306,7 +436,7 @@ def _normalize_valid_paths(raw_paths: list[str], repo: RepoInfo, cwd: Path) -> l
     for raw in raw_paths:
         try:
             rel = normalize_repo_path(repo.root, raw, cwd=cwd)
-        except ValidationError:
+        except (ValidationError, OSError, ValueError):
             continue
         if rel not in seen:
             seen.add(rel)
@@ -326,11 +456,57 @@ def _session_key_from_payload(payload: dict[str, Any]) -> str | None:
     return key
 
 
-def process_hook_payload(client: str, payload: dict[str, Any], default_cwd: Path | None = None) -> dict[str, Any] | None:
+def _repo_has_project_claude_hooks(repo: RepoInfo) -> bool:
+    """Prevent double-firing when both `--user` and project `.claude/settings.local.json` hooks exist."""
+    proj = repo.root / ".claude" / "settings.local.json"
+    if not proj.is_file():
+        return False
+    try:
+        text = proj.read_text(encoding="utf-8", errors="replace")
+        return "hook claude" in text
+    except OSError:
+        return False
+
+
+def _try_update_session(repo: RepoInfo, session_key: str, fn: Any) -> tuple[bool, Any]:
+    """Run locked session update; degrade gracefully (False, None) if session dir is unwritable (Opus M-f)."""
+    try:
+        _, res = update_session_state(repo, session_key, fn)
+        return True, res
+    except OSError:
+        return False, None
+
+
+def _build_prefilled_stop_reason(state: SessionState) -> str:
+    """Build a concrete, prefilled Stop reminder using redacted last failed cmd & edited path (Opus #5)."""
+    path_hint = state.last_edited_paths[0] if state.last_edited_paths else "<file:start-end>"
+    if state.last_failed_cmd:
+        safe_cmd = sanitize_text(redact_secrets(state.last_failed_cmd))[:100].replace('"', "'")
+        cmd_example = f'git ctx note dead_end "<what you tried>" --why "{safe_cmd} failed: <observed>" --at {sanitize_text(path_hint)}'
+    else:
+        cmd_example = f'git ctx note <dead_end|decision|howto> "<text>" --why "<reason>" --at {sanitize_text(path_hint)}'
+    return (
+        "git-ctx: You edited files and hit a command failure without recording a note. "
+        f"If you learned something non-obvious, save it with:\n  {cmd_example}\n"
+        "(saving nothing is completely fine if nothing is worth keeping)"
+    )
+
+
+def process_hook_payload(
+    client: str,
+    payload: dict[str, Any],
+    default_cwd: Path | None = None,
+    *,
+    user_level: bool = False,
+) -> dict[str, Any] | None:
     """Process one parsed hook JSON payload and return an optional JSON response object."""
     cwd_raw = payload.get("cwd")
     cwd = Path(cwd_raw) if isinstance(cwd_raw, str) and cwd_raw else (default_cwd or Path.cwd())
     repo = discover_repo(cwd)
+
+    # When invoked from user-level `~/.claude/settings.json`, avoid double-firing with project hooks.
+    if user_level and client == "claude" and _repo_has_project_claude_hooks(repo):
+        return None
 
     event_name = payload.get("hook_event_name") or payload.get("event") or ""
     if not isinstance(event_name, str) or not event_name:
@@ -342,32 +518,40 @@ def process_hook_payload(client: str, payload: dict[str, Any], default_cwd: Path
         prune_old_sessions(repo)
         source = payload.get("source")
         loaded = load_all_notes(repo)
-        cache = FileCache(repo.root)
-        items = select_for_brief(loaded.notes, repo, stale_only=False, cache=cache)
-        empty_hint = len(loaded.notes) == 0
+        # User-level global hook stays completely silent in repos with zero notes (Opus #4).
+        if user_level and not loaded.notes:
+            return None
 
+        cache = FileCache(repo.root)
+        items, gone_count = select_for_brief_with_meta(loaded.notes, repo, stale_only=False, cache=cache)
+        empty_hint = (not user_level) and (len(loaded.notes) == 0)
+
+        text: str | None = None
         if session_key is not None:
             def _apply_start(state: SessionState) -> str | None:
                 if source == "compact":
                     state.shown_brief.clear()
                     state.shown_files.clear()
                 to_show = filter_unshown(items, state.shown_brief)
-                if not to_show and not empty_hint:
+                if not to_show and not empty_hint and gone_count == 0:
                     return None
-                text, included = render_brief_text(
+                rendered, included = render_brief_text(
                     to_show,
                     repo,
                     max_chars=1200,
                     empty_hint=empty_hint,
+                    gone_count=gone_count,
                 )
                 mark_shown(included, state.shown_brief)
-                return text
+                return rendered or None
 
-            _, text = update_session_state(repo, session_key, _apply_start)
+            ok, text = _try_update_session(repo, session_key, _apply_start)
+            if not ok:
+                text, _ = render_brief_text(items, repo, max_chars=1200, empty_hint=empty_hint, gone_count=gone_count)
         else:
-            if not items and not empty_hint:
+            if not items and not empty_hint and gone_count == 0:
                 return None
-            text, _ = render_brief_text(items, repo, max_chars=1200, empty_hint=empty_hint)
+            text, _ = render_brief_text(items, repo, max_chars=1200, empty_hint=empty_hint, gone_count=gone_count)
 
         if not text:
             return None
@@ -378,13 +562,63 @@ def process_hook_payload(client: str, payload: dict[str, Any], default_cwd: Path
             }
         }
 
+    # Claude PreToolUse on Edit|Write|MultiEdit: surface unseen dead_end/decision/howto BEFORE edit lands!
+    if event_name == "PreToolUse":
+        tool_name = str(payload.get("tool_name") or "")
+        if tool_name not in _CLAUDE_EDIT_TOOLS:
+            return None
+        target_paths = _normalize_valid_paths(_extract_claude_paths(payload.get("tool_input")), repo, cwd)
+        if not target_paths:
+            return None
+        loaded = load_all_notes(repo, target_paths=target_paths)
+        if not loaded.notes:
+            return None
+        items = select_for_paths(loaded.notes, repo, target_paths, cache=FileCache(repo.root))
+        if not items:
+            return None
+
+        text = None
+        if session_key is not None:
+            def _apply_pre(state: SessionState) -> str | None:
+                to_show = filter_unshown(items, state.shown_files)
+                rendered, included = render_context_text(
+                    to_show,
+                    target_paths,
+                    max_items=3,
+                    max_chars=800,
+                    edited_warning=False,
+                    include_anchor=True,
+                )
+                mark_shown(included, state.shown_files)
+                return rendered or None
+
+            ok, text = _try_update_session(repo, session_key, _apply_pre)
+            if not ok:
+                text, _ = render_context_text(items, target_paths, max_items=3, max_chars=800, include_anchor=True)
+        else:
+            text, _ = render_context_text(items, target_paths, max_items=3, max_chars=800, include_anchor=True)
+
+        if not text:
+            return None
+        return {
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "additionalContext": text,
+            }
+        }
+
     if event_name == "PostToolUseFailure":
         tool_name = str(payload.get("tool_name") or "")
         if session_key is not None and tool_name in _SHELL_TOOLS:
+            cmd = _extract_shell_command(payload.get("tool_input"))
+            safe_cmd = sanitize_text(redact_secrets(cmd))[:120] if cmd else None
+
             def _mark_fail(state: SessionState) -> None:
                 state.command_failed = True
+                if safe_cmd:
+                    state.last_failed_cmd = safe_cmd
 
-            update_session_state(repo, session_key, _mark_fail)
+            _try_update_session(repo, session_key, _mark_fail)
         return None
 
     if event_name == "PostToolUse":
@@ -393,10 +627,13 @@ def process_hook_payload(client: str, payload: dict[str, Any], default_cwd: Path
         is_edit = False
         mark_failed = False
         mark_note_saved = False
+        failed_cmd_snippet: str | None = None
         target_paths: list[str] = []
+        focus_range: tuple[int, int] | None = None
 
         if tool_name in _CLAUDE_READ_TOOLS:
             target_paths = _normalize_valid_paths(_extract_claude_paths(tool_input), repo, cwd)
+            focus_range = _extract_read_focus_range(tool_input)
         elif tool_name in _CLAUDE_EDIT_TOOLS:
             is_edit = True
             target_paths = _normalize_valid_paths(_extract_claude_paths(tool_input), repo, cwd)
@@ -405,13 +642,13 @@ def process_hook_payload(client: str, payload: dict[str, Any], default_cwd: Path
             target_paths = _normalize_valid_paths(_extract_patch_paths(tool_input), repo, cwd)
         elif tool_name in _SHELL_TOOLS:
             cmd = _extract_shell_command(tool_input)
-            failed = _response_indicates_failure(payload, command=cmd)
+            failed = _response_indicates_failure(payload, client=client, command=cmd)
             if failed:
                 mark_failed = True
+                failed_cmd_snippet = sanitize_text(redact_secrets(cmd))[:120] if cmd else None
             elif _NOTE_CMD_RE.search(cmd):
                 mark_note_saved = True
 
-            # Handle apply_patch passed inside shell command, or regular shell file access/edits.
             patch_paths = _extract_patch_paths(tool_input)
             if patch_paths:
                 is_edit = True
@@ -421,33 +658,32 @@ def process_hook_payload(client: str, payload: dict[str, Any], default_cwd: Path
                     is_edit = True
                 target_paths = extract_existing_repo_paths_from_shell(cmd, repo.root, cwd)
 
+        def _record_flags_only(state: SessionState) -> None:
+            if is_edit:
+                state.edited_files = True
+                for p in target_paths:
+                    if p not in state.last_edited_paths:
+                        state.last_edited_paths = ([p] + state.last_edited_paths)[:3]
+            if mark_failed:
+                state.command_failed = True
+                if failed_cmd_snippet:
+                    state.last_failed_cmd = failed_cmd_snippet
+            if mark_note_saved:
+                state.note_saved = True
+
         if not target_paths:
             if session_key is not None and (is_edit or mark_failed or mark_note_saved):
-                def _mark_flags(state: SessionState) -> None:
-                    if is_edit:
-                        state.edited_files = True
-                    if mark_failed:
-                        state.command_failed = True
-                    if mark_note_saved:
-                        state.note_saved = True
-
-                update_session_state(repo, session_key, _mark_flags)
+                _try_update_session(repo, session_key, _record_flags_only)
             return None
 
         loaded = load_all_notes(repo, target_paths=target_paths)
         cache = FileCache(repo.root)
-        items = select_for_paths(loaded.notes, repo, target_paths, cache=cache)
+        items = select_for_paths(loaded.notes, repo, target_paths, cache=cache, focus_range=focus_range)
 
+        text = None
         if session_key is not None:
             def _apply_post_tool(state: SessionState) -> str | None:
-                if is_edit:
-                    state.edited_files = True
-                if mark_failed:
-                    state.command_failed = True
-                if mark_note_saved:
-                    state.note_saved = True
-
-                # Only emit "you just changed code" for notes that were NOT already known stale.
+                _record_flags_only(state)
                 newly_stale = {
                     ev.note.id
                     for ev in items
@@ -456,18 +692,28 @@ def process_hook_payload(client: str, payload: dict[str, Any], default_cwd: Path
                     and state.shown_brief.get(ev.note.id) != "needs_check"
                 }
                 to_show = filter_unshown(items, state.shown_files)
-                text, included = render_context_text(
+                rendered, included = render_context_text(
                     to_show,
                     target_paths,
                     max_items=3,
                     max_chars=800,
                     edited_warning=is_edit,
                     newly_stale_ids=newly_stale,
+                    include_anchor=True,
                 )
                 mark_shown(included, state.shown_files)
-                return text or None
+                return rendered or None
 
-            text = update_session_state(repo, session_key, _apply_post_tool)[1]
+            ok, text = _try_update_session(repo, session_key, _apply_post_tool)
+            if not ok:
+                text, _ = render_context_text(
+                    items,
+                    target_paths,
+                    max_items=3,
+                    max_chars=800,
+                    edited_warning=is_edit,
+                    include_anchor=True,
+                )
         else:
             text, _ = render_context_text(
                 items,
@@ -475,6 +721,7 @@ def process_hook_payload(client: str, payload: dict[str, Any], default_cwd: Path
                 max_items=3,
                 max_chars=800,
                 edited_warning=is_edit,
+                include_anchor=True,
             )
 
         if not text:
@@ -492,7 +739,7 @@ def process_hook_payload(client: str, payload: dict[str, Any], default_cwd: Path
         if session_key is None:
             return None
 
-        def _check_stop(state: SessionState) -> bool:
+        def _check_stop(state: SessionState) -> str | None:
             if (
                 state.edited_files
                 and state.command_failed
@@ -500,26 +747,18 @@ def process_hook_payload(client: str, payload: dict[str, Any], default_cwd: Path
                 and not state.stop_reminded
             ):
                 state.stop_reminded = True
-                return True
-            return False
+                return _build_prefilled_stop_reason(state)
+            return None
 
-        _, should_remind = update_session_state(repo, session_key, _check_stop)
-        if should_remind:
-            return {
-                "decision": "block",
-                "reason": (
-                    "git-ctx: You edited files and hit a command failure without recording a note. "
-                    'If you learned a non-obvious dead end, decision, or howto, save it with '
-                    '`git ctx note <kind> "<text>" --why "<reason>" --at <file:start-end>` '
-                    "(saving nothing is completely fine if nothing is worth keeping)."
-                ),
-            }
+        ok, reason = _try_update_session(repo, session_key, _check_stop)
+        if ok and reason:
+            return {"decision": "block", "reason": reason}
         return None
 
     return None
 
 
-def run_hook_stdin(client: str) -> int:
+def run_hook_stdin(client: str, *, user_level: bool = False) -> int:
     """Fail-open entry point reading hook JSON from stdin and writing JSON to stdout."""
     cwd_hint: Path | None = None
     try:
@@ -531,7 +770,7 @@ def run_hook_stdin(client: str) -> int:
             return 0
         if isinstance(payload.get("cwd"), str) and payload["cwd"]:
             cwd_hint = Path(payload["cwd"])
-        response = process_hook_payload(client, payload)
+        response = process_hook_payload(client, payload, user_level=user_level)
         if response is not None:
             sys.stdout.write(json.dumps(response, ensure_ascii=False) + "\n")
             sys.stdout.flush()

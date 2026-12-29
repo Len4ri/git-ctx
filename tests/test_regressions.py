@@ -606,14 +606,14 @@ class TestRegressions(unittest.TestCase):
         ml_paths = extract_existing_repo_paths_from_shell("cd src\ncat a.py", self.repo, self.repo)
         self.assertIn("src/a.py", ml_paths)
 
-        # L2: Compound command starting with `cat` still detects failure.
-        payload = {
+        # L2: Compound command starting with `cat` detects failure; plain `cat` printing log text does not.
+        payload_fail = {
             "hook_event_name": "PostToolUse",
             "tool_name": "Bash",
-            "tool_response": "Process exited with code 1\nFAILED tests/test_x.py",
+            "tool_response": "FAILED tests/test_x.py",
         }
-        self.assertTrue(_response_indicates_failure(payload, command="cat src/a.py && pytest"))
-        self.assertFalse(_response_indicates_failure(payload, command="cat src/a.py"))
+        self.assertTrue(_response_indicates_failure(payload_fail, command="cat src/a.py && pytest"))
+        self.assertFalse(_response_indicates_failure(payload_fail, command="cat src/a.py"))
 
     # M6 & L7: `./src/**` and subdir `*.py` globs normalize cleanly; confirm enforces MAX_ANCHORS.
     def test_v011_m6_l7_glob_normalization_and_confirm_anchor_limit(self) -> None:

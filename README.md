@@ -4,7 +4,7 @@
 
 **When an agent opens or edits a file, it sees the two or three things that were expensive to learn there, and whether that code has changed since.**
 
-`git-ctx` is a zero-dependency Python 3 CLI that stores short engineering notes (`dead_end`, `decision`, `fact`, `howto`, `next`) anchored to code spans, files, or globs, automatically flags changed evidence, and delivers just-in-time context to **Claude Code** and **Codex** via native hooks.
+`git-ctx` is a zero-dependency Python 3.11+ CLI that stores short engineering notes (`dead_end`, `decision`, `fact`, `howto`, `next`) anchored to code spans, files, or globs, automatically flags changed evidence, and delivers just-in-time context to **Claude Code** and **Codex** via native hooks.
 
 ---
 
@@ -20,9 +20,12 @@ ln -sf "$(pwd)/bin/git-ctx" ~/.local/bin/git-ctx
 pip install -e .
 ```
 
-Verify with:
+Install hooks once across all repos & worktrees (Claude Code), or per project:
 
 ```bash
+git ctx install claude --user   # global ~/.claude/settings.json (silent in repos with 0 notes)
+git ctx install claude          # project-local .claude/settings.local.json
+git ctx install codex           # project-local .codex/hooks.json + writable_roots
 git ctx doctor
 ```
 
@@ -31,32 +34,29 @@ git ctx doctor
 ## Quickstart
 
 ```bash
-# Record a dead end anchored to a line span (survives insertions above, rebases, and file moves)
+# Record a dead end anchored to a line span (survives insertions, indents, rebases, and moves)
 git ctx note dead_end "Polling localStorage to elect a refresh leader" \
   --why "Refresh loop in multi-tab test (Safari 17)" \
   --at src/auth/client.ts:118-141
 
-# Record a decision or fact
-git ctx note decision "Use BroadcastChannel for tab coordination" \
-  --why "Per-tab locks cannot coordinate across tabs" \
-  --at src/auth/client.ts
-
-# Query context for a path or get a branch brief / Markdown handoff
+# Query context for paths or your current branch diff
 git ctx context src/auth/client.ts
+git ctx context --diff [base]
+
+# Search/filter notes, view brief, or generate a Markdown handoff
+git ctx list --kind dead_end --status all --match refresh
 git ctx brief
 git ctx brief --markdown
+git ctx brief --stale --diff --fail-on-stale
 
-# Revalidate or retire stale notes
-git ctx brief --stale
-git ctx confirm <id>
+# Inspect what changed on a stale note, refresh in place, or retire
+git ctx show <id> --diff
+git ctx confirm <id> [--at <file:start-end>] [--text "..."] [--why "..."]
 git ctx retire <id> --reason "Replaced by Web Locks API"
 
 # Share selected private notes into .ctx/notes/ for PR review (never auto-commits)
 git ctx share <id> --yes
-
-# Wire up Claude Code or Codex hooks in the current repo
-git ctx install claude
-git ctx install codex
+git ctx share <id> --update --yes
 ```
 
 ---
@@ -64,19 +64,19 @@ git ctx install codex
 ## How it works
 
 - **Private by default, shared across worktrees:** Private notes live in `<git-common-dir>/ctx/notes/<ulid>.json` (never dirtying your working tree). Shared notes live in `.ctx/notes/<ulid>.json`.
-- **Language-agnostic span anchoring:** `file:start-end` hashes the span's lines (CRLF-normalized, ≥3 non-blank lines) and matches via a sliding window—no Tree-sitter grammars needed, works across rebases, squashes, insertions above, and file moves.
+- **Language-agnostic, indentation-tolerant span anchoring:** `file:start-end` hashes exact lines plus a stripped-whitespace fallback (`ws_sha256`), matching via a sliding window—survives insertions above, formatting/indentation wraps, rebases, squashes, and `git mv` renames without Tree-sitter.
 - **Kind-aware staleness:**
   - `fact` and `howto` flip to `NEEDS CHECK` when their anchored code changes.
-  - `dead_end` and `decision` still render normally with `(code changed since)` (since a dead end is typically recorded right before the real fix edits that code).
-  - `next` is branch-scoped with no staleness.
-- **Fail-open hooks:** `SessionStart` delivers a brief (≤1,200 chars), `PostToolUse` delivers up to 3 relevant notes (≤800 chars, silent if none, session-deduplicated), and `Stop` reminds at most once per session only when files were edited, a command failed, and no note was saved.
+  - `dead_end` and `decision` still render normally with `(code changed since)`.
+  - `next` is branch-scoped with no staleness and promoted in `SessionStart` briefs.
+- **Location-aware, fail-open hooks:** `SessionStart` delivers a brief (≤1,200 chars), Claude `PreToolUse` delivers unseen notes *before* edits land, `PostToolUse` delivers up to 3 notes with exact line ranges ranked by `Read` `offset`/`limit` (≤800 chars, silent if none, session-deduplicated), and `Stop` offers at most one prefilled reminder per session only when files were edited, a command failed, and no note was saved.
 
 ---
 
 ## Verification & Evals
 
 ```bash
-# Gate A: deterministic test suite
+# Gate A: deterministic + regression test suite
 python3 -m unittest discover -s tests -v
 
 # Gate C: Git history replay (measure span vs file staleness noise on any Git repo)

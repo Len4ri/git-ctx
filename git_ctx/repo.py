@@ -1,7 +1,8 @@
-"""Git repository discovery and safe repo-relative path handling."""
+"""Git repository discovery, diff/rename queries, and safe repo-relative path handling."""
 
 from __future__ import annotations
 
+import hashlib
 import os
 import subprocess
 from dataclasses import dataclass
@@ -40,8 +41,10 @@ class RepoInfo:
 
     @property
     def cache_file(self) -> Path:
-        # Per-worktree cache file so linked worktrees on different branches never thrash.
-        return self.git_dir / "ctx-notes-cache.json"
+        # Per-worktree cache stored INSIDE <common-dir>/ctx/cache/ so Codex workspace-write
+        # writable_roots covers it while linked worktrees still stay isolated.
+        wt_hash = hashlib.sha256(str(self.git_dir).encode("utf-8")).hexdigest()[:12]
+        return self.private_ctx_dir / "cache" / f"{wt_hash}.json"
 
 
 def _run_git(args: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
@@ -55,11 +58,18 @@ def _run_git(args: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
     )
 
 
-def _fast_discover_standard_repo(start: Path) -> RepoInfo | None:
-    """Fast-path discovery for standard repos (avoids spawning git subprocesses on hot hook paths).
+def _run_git_bytes(args: list[str], cwd: Path) -> subprocess.CompletedProcess[bytes]:
+    return subprocess.run(
+        ["git", *args],
+        cwd=str(cwd),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+    )
 
-    Falls back to `git rev-parse` for linked worktrees (.git files), submodules, or unusual layouts.
-    """
+
+def _fast_discover_standard_repo(start: Path) -> RepoInfo | None:
+    """Fast-path discovery for standard repos (avoids spawning git subprocesses on hot hook paths)."""
     if os.environ.get("GIT_DIR") or os.environ.get("GIT_WORK_TREE"):
         return None
     cur = start
@@ -77,7 +87,6 @@ def _fast_discover_standard_repo(start: Path) -> RepoInfo | None:
             head: str | None = None
             if head_text.startswith("ref: "):
                 ref = head_text[5:].strip()
-                # Reftable repos store `ref: refs/heads/.invalid` in HEAD -> fall back to git rev-parse (L3).
                 if ref == "refs/heads/.invalid":
                     return None
                 if ref.startswith("refs/heads/"):
@@ -149,22 +158,17 @@ def discover_repo(cwd: Path | None = None) -> RepoInfo:
 
 
 def is_working_tree_dirty(repo_root: Path) -> bool:
-    proc = _run_git(["status", "--porcelain"], repo_root)
-    return proc.returncode == 0 and bool(proc.stdout.strip())
+    proc = _run_git_bytes(["status", "--porcelain", "-z"], repo_root)
+    return proc.returncode == 0 and bool(proc.stdout)
 
 
-def list_repo_files(repo_root: Path, limit: int = 2000) -> list[str]:
-    """Return bounded list of UTF-8 tracked + untracked repo-relative paths (skips non-UTF-8 safely)."""
-    proc = subprocess.run(
-        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
-        cwd=str(repo_root),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        check=False,
-    )
+def list_repo_files(repo_root: Path, limit: int = 2000) -> tuple[list[str], bool]:
+    """Return (paths, truncated) of UTF-8 tracked + untracked repo-relative paths."""
+    proc = _run_git_bytes(["ls-files", "-z", "--cached", "--others", "--exclude-standard"], repo_root)
     if proc.returncode != 0:
-        return []
+        return [], False
     out: list[str] = []
+    truncated = False
     for raw_rel in proc.stdout.split(b"\x00"):
         if not raw_rel:
             continue
@@ -172,10 +176,88 @@ def list_repo_files(repo_root: Path, limit: int = 2000) -> list[str]:
             rel = raw_rel.decode("utf-8")
         except UnicodeDecodeError:
             continue
-        out.append(rel)
         if len(out) >= limit:
+            truncated = True
             break
+        out.append(rel)
+    return out, truncated
+
+
+def list_diff_paths(repo_root: Path, base: str | None = None) -> list[str]:
+    """Return changed (modified/added/renamed) + untracked repo-relative paths against base or HEAD."""
+    seen: set[str] = set()
+    out: list[str] = []
+
+    def _add_z(raw: bytes) -> None:
+        for item in raw.split(b"\x00"):
+            if not item:
+                continue
+            try:
+                rel = item.decode("utf-8")
+            except UnicodeDecodeError:
+                continue
+            if rel not in seen:
+                seen.add(rel)
+                out.append(rel)
+
+    if base:
+        p1 = _run_git_bytes(["diff", "-z", "--name-only", base], repo_root)
+        if p1.returncode != 0:
+            raise CtxError(f"invalid git diff base '{base}': {p1.stderr.decode('utf-8', errors='replace').strip()}")
+        _add_z(p1.stdout)
+    else:
+        # Compare working tree + index against HEAD (falls back to unstaged + staged if HEAD unborn).
+        p1 = _run_git_bytes(["diff", "-z", "--name-only", "HEAD"], repo_root)
+        if p1.returncode == 0:
+            _add_z(p1.stdout)
+        else:
+            _add_z(_run_git_bytes(["diff", "-z", "--name-only"], repo_root).stdout)
+            _add_z(_run_git_bytes(["diff", "-z", "--name-only", "--cached"], repo_root).stdout)
+
+    # Also include untracked non-ignored files.
+    p_untracked = _run_git_bytes(["ls-files", "-z", "--others", "--exclude-standard"], repo_root)
+    if p_untracked.returncode == 0:
+        _add_z(p_untracked.stdout)
     return out
+
+
+def find_git_renames_since(repo_root: Path, commit: str) -> dict[str, str]:
+    """Return {old_path: new_path} for files renamed between `commit` and current working tree/index."""
+    if not commit or not commit.strip():
+        return {}
+    # Validate commit looks like a hex SHA (avoid option injection).
+    clean_commit = commit.strip()
+    if any(c not in "0123456789abcdefABCDEF" for c in clean_commit):
+        return {}
+    proc = _run_git_bytes(["diff", "-z", "-M", "--name-status", "--diff-filter=R", clean_commit], repo_root)
+    if proc.returncode != 0:
+        return {}
+    parts = [p for p in proc.stdout.split(b"\x00") if p]
+    renames: dict[str, str] = {}
+    i = 0
+    while i + 2 < len(parts):
+        status = parts[i].decode("utf-8", errors="replace")
+        if status.startswith("R"):
+            try:
+                old_p = parts[i + 1].decode("utf-8")
+                new_p = parts[i + 2].decode("utf-8")
+                renames[old_p] = new_p
+            except UnicodeDecodeError:
+                pass
+            i += 3
+        else:
+            i += 1
+    return renames
+
+
+def git_show_file_bytes(repo_root: Path, commit: str, rel_path: str) -> bytes | None:
+    """Read raw file bytes at `commit:rel_path`, or None if unavailable."""
+    if not commit or any(c not in "0123456789abcdefABCDEF" for c in commit):
+        return None
+    proc = _run_git_bytes(["show", f"{commit}:{rel_path}"], repo_root)
+    if proc.returncode != 0:
+        return None
+    return proc.stdout
 
 
 def _resolve_preserving_nonexistent(path: Path) -> Path:
@@ -200,11 +282,7 @@ def _resolve_preserving_nonexistent(path: Path) -> Path:
 
 
 def normalize_repo_path(repo_root: Path, raw_path: str, cwd: Path | None = None) -> str:
-    """Convert a user or tool path into a safe POSIX repo-relative path.
-
-    Handles symlinked workspace roots (e.g. macOS /tmp -> /private/tmp or symlinked
-    project dirs) while rejecting path traversal and symlinks escaping repo_root.
-    """
+    """Convert a user or tool path into a safe POSIX repo-relative path."""
     if not raw_path or "\x00" in raw_path:
         raise ValidationError(f"invalid path: {raw_path!r}")
     ensure_valid_utf8(raw_path, "path", as_validation=True)
@@ -241,7 +319,7 @@ def normalize_repo_path(repo_root: Path, raw_path: str, cwd: Path | None = None)
 
 
 def safe_repo_file(repo_root: Path, rel_path: str) -> Path:
-    """Resolve a stored repo-relative path safely, preventing traversal or symlink escape."""
+    """Resolve a stored repo-relative path safely, blocking traversal, symlinks outside repo, and .git/."""
     if not rel_path or "\x00" in rel_path or rel_path.startswith("/"):
         raise ValidationError(f"unsafe stored path: {rel_path!r}")
     parts = rel_path.replace("\\", "/").split("/")
@@ -252,9 +330,12 @@ def safe_repo_file(repo_root: Path, rel_path: str) -> Path:
     full = root_resolved.joinpath(*parts)
     resolved = _resolve_preserving_nonexistent(full)
     try:
-        resolved.relative_to(root_resolved)
+        rel = resolved.relative_to(root_resolved)
     except ValueError:
         raise ValidationError(f"stored path escapes repository root: {rel_path!r}")
+    posix = rel.as_posix()
+    if posix == ".git" or posix.startswith(".git/"):
+        raise ValidationError(f"stored path targets .git directory: {rel_path!r}")
     return full
 
 
@@ -272,7 +353,6 @@ def assert_safe_shared_dir(repo: RepoInfo, for_write: bool = False) -> None:
             except ValueError as exc:
                 raise CtxError(f"shared directory escapes repository root: {d}") from exc
     if for_write:
-        # Also verify resolved target path before mkdir.
         resolved = _resolve_preserving_nonexistent(repo.shared_notes_dir)
         try:
             resolved.relative_to(root_resolved)
@@ -280,28 +360,113 @@ def assert_safe_shared_dir(repo: RepoInfo, for_write: bool = False) -> None:
             raise CtxError(f"shared notes directory escapes repository root: {repo.shared_notes_dir}") from exc
 
 
+def _escape_literal_brackets(seg: str) -> str:
+    return seg.replace("[", r"\[")
+
+
+def _clean_glob_segments(pattern: str) -> str:
+    """Collapse redundant slashes (`//`) and `/./` segments inside a glob."""
+    parts = [p for p in pattern.split("/") if p not in ("", ".")]
+    return "/".join(parts)
+
+
+def _escape_existing_bracket_dirs(pattern: str, repo_root: Path) -> str:
+    """Escape `[` in non-wildcard directory prefixes that exist literally on disk (e.g. `app/[id]/**`)."""
+    segs = pattern.split("/")
+    out: list[str] = []
+    cur = repo_root
+    still_literal = True
+    for idx, seg in enumerate(segs):
+        is_last = idx == len(segs) - 1
+        if still_literal and "*" not in seg and "?" not in seg:
+            unescaped = seg.replace(r"\[", "[")
+            cand = cur / unescaped
+            if not is_last and cand.is_dir():
+                out.append(_escape_literal_brackets(unescaped))
+                cur = cand
+                continue
+            still_literal = False
+        else:
+            still_literal = False
+        out.append(seg)
+    return "/".join(out)
+
+
 def normalize_glob(raw_glob: str, repo_root: Path | None = None, cwd: Path | None = None) -> str:
-    """Validate and normalize a display-only glob pattern, honoring subdirectory cwd and stripping `./`."""
+    """Validate and normalize a display-only glob pattern.
+
+    - Supports `./` and `../` relative to `cwd` (resolving sibling paths like `../tests/**/*.py`).
+    - When run from a subdirectory without `./` or `../`, checks cwd-relative first if it matches
+      existing repo files, otherwise keeps repo-relative so `src/auth/**` works from `tests/`.
+    - Escapes literal bracketed directories (e.g. `app/[id]/**`, `app/[user-id]/*.tsx`) that exist on disk.
+    """
     cleaned = raw_glob.replace("\\", "/").strip()
-    while cleaned.startswith("./"):
-        cleaned = cleaned[2:]
     if not cleaned or "\x00" in cleaned:
         raise ValidationError(f"invalid glob pattern: {raw_glob!r}")
     ensure_valid_utf8(cleaned, "glob pattern", as_validation=True)
-    if cleaned.startswith("/") or ".." in cleaned.split("/"):
+    if cleaned.startswith("/"):
         raise ValidationError(
-            f"glob pattern must be repo-relative without '..': '{raw_glob}'",
+            f"glob pattern must be repo-relative: '{raw_glob}'",
             example='git ctx note howto "Run integration tests with -k auth" --at "src/auth/**"',
         )
-    if repo_root is not None and cwd is not None and not cleaned.startswith("**/"):
+
+    explicit_rel = cleaned.startswith("./") or cleaned.startswith("../")
+    rel_cwd = ""
+    if repo_root is not None and cwd is not None:
         try:
-            rel_cwd = cwd.resolve().relative_to(repo_root.resolve()).as_posix()
-            if rel_cwd and rel_cwd != ".":
-                prefix = rel_cwd + "/"
-                if not cleaned.startswith(prefix):
-                    cleaned = prefix + cleaned
+            rc = cwd.resolve().relative_to(repo_root.resolve()).as_posix()
+            rel_cwd = "" if rc == "." else rc
         except ValueError:
-            pass
+            rel_cwd = ""
+
+    if explicit_rel:
+        base_parts = rel_cwd.split("/") if rel_cwd else []
+        merged = list(base_parts)
+        for part in cleaned.split("/"):
+            if part in ("", "."):
+                continue
+            if part == "..":
+                if not merged:
+                    raise ValidationError(
+                        f"glob pattern escapes repository root: '{raw_glob}'",
+                        example='git ctx note howto "Run tests" --at "tests/**/*.py"',
+                    )
+                merged.pop()
+            else:
+                merged.append(part)
+        cleaned = "/".join(merged)
+    else:
+        if ".." in cleaned.split("/"):
+            raise ValidationError(
+                f"glob pattern must not contain '..' mid-path: '{raw_glob}'",
+                example='git ctx note howto "Run tests" --at "src/auth/**"',
+            )
+        cleaned = _clean_glob_segments(cleaned)
+        if repo_root is not None and rel_cwd and not cleaned.startswith("**/"):
+            # Escape brackets in rel_cwd prefix if present (e.g. cwd = app/[id]).
+            escaped_cwd = "/".join(_escape_literal_brackets(p) for p in rel_cwd.split("/"))
+            cwd_candidate = f"{escaped_cwd}/{cleaned}"
+            repo_candidate = _escape_existing_bracket_dirs(cleaned, repo_root)
+            cwd_candidate = _escape_existing_bracket_dirs(cwd_candidate, repo_root)
+            # Check which form matches existing files in the repo (cwd-relative first, then repo-relative).
+            from .anchor import glob_matches
+
+            repo_files, _ = list_repo_files(repo_root, limit=2000)
+            cwd_has_match = any(glob_matches(cwd_candidate, f) for f in repo_files)
+            repo_has_match = any(glob_matches(repo_candidate, f) for f in repo_files)
+            if cwd_has_match:
+                cleaned = cwd_candidate
+            elif repo_has_match:
+                cleaned = repo_candidate
+            else:
+                cleaned = cwd_candidate if "/" not in cleaned else repo_candidate
+
+    if not cleaned:
+        raise ValidationError(f"invalid glob pattern: {raw_glob!r}")
+
+    if repo_root is not None:
+        cleaned = _escape_existing_bracket_dirs(cleaned, repo_root)
+
     err = validate_glob_syntax(cleaned)
     if err:
         raise ValidationError(

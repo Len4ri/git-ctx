@@ -21,7 +21,7 @@ from .model import (
     ValidationError,
     utc_now_iso,
 )
-from .repo import RepoInfo, assert_safe_shared_dir
+from .repo import RepoInfo, assert_safe_shared_dir, safe_repo_file
 
 try:
     import fcntl
@@ -34,41 +34,88 @@ except ImportError:
     msvcrt = None  # type: ignore[assignment]
 
 
-SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+# High-confidence provider token patterns (always scanned on all fields including anchor labels).
+STRONG_SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("AWS Access Key", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
     ("GitHub Token", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}\b")),
+    ("GitLab Token", re.compile(r"\bglpat-[A-Za-z0-9_-]{20,}\b")),
+    ("Google API Key", re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b")),
+    ("Stripe Secret Key", re.compile(r"\b(?:sk|rk)_live_[0-9A-Za-z]{20,}\b")),
+    ("npm Token", re.compile(r"\bnpm_[A-Za-z0-9]{30,}\b")),
     ("API Secret Key", re.compile(r"\bsk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}\b")),
     ("Slack Token", re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b")),
     ("Private Key Header", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
     ("Bearer/JWT Token", re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b")),
+    ("Bearer Header Token", re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]{20,}\b")),
     ("URI Credentials", re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@]+:[^/\s@]{4,}@[^\s/]+")),
-    (
-        "Credential Assignment",
-        re.compile(
-            r"""(?i)(?:['"]?[A-Z0-9_]*(?:password|passwd|secret|api[_-]?key|access[_-]?token|private[_-]?key|secret[_-]?access[_-]?key)['"]?)\s*[:=]\s*['"]?[A-Za-z0-9/+=._-]{6,}"""
-        ),
-    ),
 ]
 
+# Heuristic credential assignment pattern — skips common type annotations, env lookups, and function calls.
+_CRED_ASSIGN_RE = re.compile(
+    r"""(?i)(?:['"]?[A-Z0-9_]*(?:password|passwd|secret|api[_-]?key|access[_-]?token|private[_-]?key|secret[_-]?access[_-]?key)['"]?)\s*[:=]\s*(['"]?)([A-Za-z0-9/+=._-]{6,})\1(?!\s*\()"""
+)
+_BENIGN_CRED_VALUES = frozenset({
+    "string", "number", "boolean", "object", "unknown", "optional", "nullable",
+    "undefined", "required", "redacted", "changeme", "placeholder", "example",
+    "secret", "password", "passwd", "token", "apikey", "api_key",
+    "process.env", "os.environ", "settings", "config",
+})
 
-def scan_secrets(text: str) -> list[str]:
+
+def _has_cred_assignment(text: str) -> bool:
+    for m in _CRED_ASSIGN_RE.finditer(text):
+        quote, val = m.group(1), m.group(2)
+        low = val.lower().rstrip(";,")
+        if low in _BENIGN_CRED_VALUES:
+            continue
+        if not quote and (
+            low.startswith(("env.", "os.", "self.", "this.", "props.", "config.", "settings.", "process."))
+            or low.startswith(("get_", "load_", "read_", "fetch_", "parse_"))
+        ):
+            continue
+        return True
+    return False
+
+
+def scan_secrets(text: str, include_assignments: bool = True) -> list[str]:
     """Return list of secret pattern names matched in text."""
-    return [name for name, rx in SECRET_PATTERNS if rx.search(text)]
+    hits = [name for name, rx in STRONG_SECRET_PATTERNS if rx.search(text)]
+    if include_assignments and _has_cred_assignment(text):
+        hits.append("Credential Assignment")
+    return hits
 
 
 def scan_note_secrets(note: Note) -> list[str]:
-    parts = [note.text]
+    """Scan user-authored note text/why/branch/retired_reason (and strong tokens in anchor labels)."""
+    authored = [note.text]
     if note.why:
-        parts.append(note.why)
+        authored.append(note.why)
     if note.branch:
-        parts.append(note.branch)
+        authored.append(note.branch)
     if note.retired_reason:
-        parts.append(note.retired_reason)
+        authored.append(note.retired_reason)
+    hits = scan_secrets("\n".join(authored), include_assignments=True)
+
+    # On auto-extracted anchor labels/paths, only flag high-confidence tokens (avoid `secret: string;` FPs).
+    auto_parts = []
     for a in note.anchors:
-        parts.append(a.path)
+        auto_parts.append(a.path)
         if a.label:
-            parts.append(a.label)
-    return scan_secrets("\n".join(parts))
+            auto_parts.append(a.label)
+    if auto_parts:
+        for h in scan_secrets("\n".join(auto_parts), include_assignments=False):
+            if h not in hits:
+                hits.append(h)
+    return hits
+
+
+def redact_secrets(text: str) -> str:
+    """Best-effort redaction for private session hints (e.g. last failed command)."""
+    out = text
+    for _, rx in STRONG_SECRET_PATTERNS:
+        out = rx.sub("<redacted>", out)
+    out = _CRED_ASSIGN_RE.sub(lambda m: m.group(0).replace(m.group(2), "<redacted>"), out)
+    return out
 
 
 def atomic_write_bytes(
@@ -114,7 +161,6 @@ def atomic_write_json(
     fsync: bool = True,
     follow_symlink: bool = False,
 ) -> None:
-    """Write JSON atomically via temp file + optional fsync + os.replace."""
     serialized = (json.dumps(payload, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
     atomic_write_bytes(path, serialized, fsync=fsync, follow_symlink=follow_symlink)
 
@@ -140,7 +186,6 @@ def _file_lock(lock_path: Path) -> Iterator[None]:
 
 @contextlib.contextmanager
 def store_lock(repo: RepoInfo) -> Iterator[None]:
-    """Acquire an exclusive advisory lock on <git-common-dir>/ctx/.lock."""
     with _file_lock(repo.private_ctx_dir / ".lock"):
         yield
 
@@ -200,7 +245,7 @@ def _invalidate_cache(repo: RepoInfo) -> None:
 
 
 def _manifest_hash(repo: RepoInfo, include_shared: bool) -> tuple[str, bool]:
-    """Compute a fast SHA-256 digest over filenames, mtimes, sizes, and modes."""
+    """Compute SHA-256 digest over filenames, inodes, mtimes, sizes, and modes."""
     h = hashlib.sha256()
     has_any = False
     dirs: list[tuple[str, Path]] = []
@@ -223,7 +268,9 @@ def _manifest_hash(repo: RepoInfo, include_shared: bool) -> tuple[str, bool]:
             has_any = True
             try:
                 st = entry.stat(follow_symlinks=False)
-                h.update(f"{visibility}\0{name}\0{st.st_mtime_ns}\0{st.st_size}\0{st.st_mode}\n".encode("utf-8"))
+                h.update(
+                    f"{visibility}\0{name}\0{st.st_ino}\0{st.st_mtime_ns}\0{st.st_size}\0{st.st_mode}\n".encode("utf-8")
+                )
             except OSError:
                 h.update(f"{visibility}\0{name}\0err\n".encode("utf-8"))
     return h.hexdigest(), has_any
@@ -239,7 +286,7 @@ def _write_cache_best_effort(
         cpath = repo.cache_file
         by_path: dict[str, list[int]] = {}
         globs: list[int] = []
-        span_paths: dict[str, list[int]] = {}
+        content_paths: dict[str, list[int]] = {}
         serialized_notes = []
         for idx, s in enumerate(notes):
             nd = s.note.to_dict()
@@ -250,17 +297,21 @@ def _write_cache_best_effort(
                 if a.kind == "glob":
                     globs.append(idx)
                 else:
+                    # Only index safe repo-relative paths.
+                    try:
+                        safe_repo_file(repo.root, a.path)
+                    except ValidationError:
+                        continue
                     by_path.setdefault(a.path, []).append(idx)
-                    if a.kind == "span":
-                        span_paths.setdefault(a.path, []).append(idx)
+                    content_paths.setdefault(a.path, []).append(idx)
 
         payload = {
-            "v": 3,
+            "v": 4,
             "hash": mhash,
             "warnings": warnings,
             "by_path": by_path,
             "globs": globs,
-            "span_paths": span_paths,
+            "content_paths": content_paths,
             "notes": serialized_notes,
         }
         data = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
@@ -270,11 +321,7 @@ def _write_cache_best_effort(
 
 
 def load_all_notes(repo: RepoInfo, target_paths: list[str] | None = None, use_cache: bool = True) -> LoadResult:
-    """Load private and shared notes, using a per-worktree mtime/size cache when valid.
-
-    Malformed notes are skipped and their warnings are cached alongside valid notes so
-    one bad file never permanently disables caching.
-    """
+    """Load private and shared notes, using a per-worktree cache inside <common-dir>/ctx/cache/."""
     shared_safe = True
     shared_dir_warning: str | None = None
     try:
@@ -290,15 +337,20 @@ def load_all_notes(repo: RepoInfo, target_paths: list[str] | None = None, use_ca
         try:
             with open(cpath, "r", encoding="utf-8") as f:
                 cached = json.load(f)
-            if isinstance(cached, dict) and cached.get("v") == 3 and cached.get("hash") == mhash:
+            if isinstance(cached, dict) and cached.get("v") == 4 and cached.get("hash") == mhash:
                 raw_items = cached.get("notes", [])
                 if target_paths is not None:
                     by_path = cached.get("by_path", {})
                     cand_indices: set[int] = set(cached.get("globs", []))
                     for tp in target_paths:
                         cand_indices.update(by_path.get(tp, ()))
-                    for spath, idxs in cached.get("span_paths", {}).items():
-                        if not (repo.root / spath).is_file():
+                    # Include notes whose original file is missing (for rename/move detection), using safe_repo_file!
+                    for cpath_rel, idxs in cached.get("content_paths", {}).items():
+                        try:
+                            full = safe_repo_file(repo.root, cpath_rel)
+                        except ValidationError:
+                            continue
+                        if not full.is_file():
                             cand_indices.update(idxs)
                     selected = [raw_items[i] for i in sorted(cand_indices)]
                 else:
@@ -324,7 +376,7 @@ def load_all_notes(repo: RepoInfo, target_paths: list[str] | None = None, use_ca
     shared = _load_dir(repo.shared_notes_dir, "shared", warnings) if shared_safe else []
     private = _load_dir(repo.private_notes_dir, "private", warnings)
 
-    # Dedupe by ID: retirement always wins, then newest updated_at, then shared copy.
+    # Dedupe by ID: retirement wins, then newest updated_at, then shared copy.
     by_id: dict[str, StoredNote] = {}
     for item in shared:
         by_id[item.note.id] = item
@@ -345,12 +397,10 @@ def load_all_notes(repo: RepoInfo, target_paths: list[str] | None = None, use_ca
 
 
 def save_note(repo: RepoInfo, note: Note, visibility: str = "private") -> Path:
-    """Save a single note atomically under the store lock."""
     return save_notes_batch(repo, [note], visibility=visibility)[0]
 
 
 def save_notes_batch(repo: RepoInfo, notes: list[Note], visibility: str = "private") -> list[Path]:
-    """Save one or more already-validated notes under a single store lock."""
     if visibility == "shared":
         assert_safe_shared_dir(repo, for_write=True)
         target_dir = repo.shared_notes_dir
@@ -393,13 +443,38 @@ def _resolve_in_list(notes: list[StoredNote], id_query: str) -> StoredNote:
 
 
 def resolve_note_by_id(repo: RepoInfo, id_query: str) -> StoredNote:
-    """Resolve a full ULID, or an unambiguous prefix or suffix (min 4 chars, case-insensitive)."""
     loaded = load_all_notes(repo)
     return _resolve_in_list(loaded.notes, id_query)
 
 
-def mutate_note(repo: RepoInfo, id_query: str, mutator: Callable[[StoredNote], None]) -> StoredNote:
-    """Perform an atomic locked read-modify-write on a note, syncing both shared & private copies if both exist."""
+def _sanitized_shared_copy(note: Note) -> Note:
+    return Note(
+        v=note.v,
+        id=note.id,
+        kind=note.kind,
+        text=note.text,
+        why=note.why,
+        anchors=list(note.anchors),
+        status=note.status,
+        retired_reason=note.retired_reason,
+        superseded_by=note.superseded_by,
+        branch=note.branch,
+        commit=note.commit,
+        client=None,
+        session=None,
+        created_at=note.created_at,
+        updated_at=note.updated_at,
+    )
+
+
+def mutate_note(
+    repo: RepoInfo,
+    id_query: str,
+    mutator: Callable[[StoredNote], None],
+    *,
+    is_retire: bool = False,
+) -> StoredNote:
+    """Atomic locked RMW on a note, syncing both shared & private copies and blocking newly introduced secrets."""
     with store_lock(repo):
         loaded = load_all_notes(repo, use_cache=False)
         stored = _resolve_in_list(loaded.notes, id_query)
@@ -409,47 +484,41 @@ def mutate_note(repo: RepoInfo, id_query: str, mutator: Callable[[StoredNote], N
         if stored.visibility == "shared" or has_shared:
             assert_safe_shared_dir(repo, for_write=True)
 
+        old_hits = set(scan_note_secrets(stored.note))
         mutator(stored)
-        # Guard against introducing secrets into an already-shared note via retire/confirm (M2).
-        if stored.visibility == "shared" or has_shared:
-            hits = scan_note_secrets(stored.note)
-            if hits:
-                raise ValidationError(
-                    f"refusing to write possible secret into shared note {stored.note.id} ({', '.join(hits)})",
-                )
-        stored.note.updated_at = utc_now_iso()
-        atomic_write_json(stored.path, stored.note.to_dict())
 
-        # Keep both copies synchronized when a note has been shared (fixes H-4: retire/confirm across worktrees).
+        # Only block secrets newly introduced by this mutation; on retire, only scan retired_reason
+        # so an already-tainted shared note can ALWAYS be retired (M-a / Neon H1).
+        if stored.visibility == "shared" or has_shared:
+            if is_retire:
+                new_hits = scan_secrets(stored.note.retired_reason or "", include_assignments=True)
+            else:
+                new_hits = [h for h in scan_note_secrets(stored.note) if h not in old_hits]
+            if new_hits:
+                raise ValidationError(
+                    f"refusing to write possible secret into shared note {stored.note.id} ({', '.join(new_hits)})",
+                )
+
+        stored.note.updated_at = utc_now_iso()
+        if stored.path == shared_path:
+            atomic_write_json(shared_path, _sanitized_shared_copy(stored.note).to_dict())
+        else:
+            atomic_write_json(stored.path, stored.note.to_dict())
+
         if stored.path != private_path and private_path.is_file() and not private_path.is_symlink():
             atomic_write_json(private_path, stored.note.to_dict())
         elif stored.path != shared_path and has_shared:
-            clean_shared = Note(
-                v=stored.note.v,
-                id=stored.note.id,
-                kind=stored.note.kind,
-                text=stored.note.text,
-                why=stored.note.why,
-                anchors=list(stored.note.anchors),
-                status=stored.note.status,
-                retired_reason=stored.note.retired_reason,
-                superseded_by=stored.note.superseded_by,
-                branch=stored.note.branch,
-                commit=stored.note.commit,
-                client=None,
-                session=None,
-                created_at=stored.note.created_at,
-                updated_at=stored.note.updated_at,
-            )
-            atomic_write_json(shared_path, clean_shared.to_dict())
+            atomic_write_json(shared_path, _sanitized_shared_copy(stored.note).to_dict())
         _invalidate_cache(repo)
         return stored
 
 
-def prepare_shared_note(stored: StoredNote) -> Note:
-    """Return a sanitized copy of a private note ready for .ctx/notes/."""
-    if stored.visibility == "shared":
-        raise CtxError(f"note {stored.note.id} is already shared at {stored.path}")
+def prepare_shared_note(stored: StoredNote, allow_update: bool = False) -> Note:
+    """Return a sanitized copy of a note ready for `.ctx/notes/`."""
+    if stored.visibility == "shared" and not allow_update:
+        raise CtxError(
+            f"note {stored.note.id} is already shared at {stored.path} (pass `--update` to overwrite it)"
+        )
 
     hits = scan_note_secrets(stored.note)
     if hits:
@@ -457,55 +526,39 @@ def prepare_shared_note(stored: StoredNote) -> Note:
             f"refusing to share note {stored.note.id}: possible secret detected ({', '.join(hits)})",
         )
 
-    return Note(
-        v=stored.note.v,
-        id=stored.note.id,
-        kind=stored.note.kind,
-        text=stored.note.text,
-        why=stored.note.why,
-        anchors=list(stored.note.anchors),
-        status=stored.note.status,
-        retired_reason=stored.note.retired_reason,
-        superseded_by=stored.note.superseded_by,
-        branch=stored.note.branch,
-        commit=stored.note.commit,
-        client=None,
-        session=None,
-        created_at=stored.note.created_at,
-        updated_at=utc_now_iso(),
-    )
+    clean = _sanitized_shared_copy(stored.note)
+    clean.updated_at = utc_now_iso()
+    return clean
 
 
-def share_note(repo: RepoInfo, id_query: str) -> Path:
-    """Write a sanitized shared copy into .ctx/notes/<id>.json under lock.
-
-    Retains the private copy in <git-common-dir>/ctx/notes/ so linked worktrees
-    and branches without the committed file do not lose access to the note.
-    """
+def share_note(repo: RepoInfo, id_query: str, allow_update: bool = False) -> Path:
+    """Write (or with `allow_update=True`, refresh) a sanitized shared copy in `.ctx/notes/<id>.json`."""
     assert_safe_shared_dir(repo, for_write=True)
     with store_lock(repo):
         loaded = load_all_notes(repo, use_cache=False)
         stored = _resolve_in_list(loaded.notes, id_query)
-        clean = prepare_shared_note(stored)
-        dest = repo.shared_notes_dir / f"{clean.id}.json"
-        if dest.exists():
-            raise CtxError(f"shared note already exists at {dest}")
+        dest = repo.shared_notes_dir / f"{stored.note.id}.json"
+        if dest.exists() and not allow_update:
+            raise CtxError(f"shared note already exists at {dest} (pass `--update` to overwrite it)")
+        clean = prepare_shared_note(stored, allow_update=allow_update)
         atomic_write_json(dest, clean.to_dict())
         _invalidate_cache(repo)
         return dest
 
 
-# --- Per-session hook state (locked RMW, separate brief vs file dedup) ---
+# --- Per-session hook state (locked RMW, separate brief vs file dedup, prefilled Stop context) ---
 
 @dataclass
 class SessionState:
     session_key: str
-    shown_brief: dict[str, str] = field(default_factory=dict)  # note_id -> validity
-    shown_files: dict[str, str] = field(default_factory=dict)  # note_id -> validity
+    shown_brief: dict[str, str] = field(default_factory=dict)
+    shown_files: dict[str, str] = field(default_factory=dict)
     edited_files: bool = False
     command_failed: bool = False
     note_saved: bool = False
     stop_reminded: bool = False
+    last_failed_cmd: str | None = None
+    last_edited_paths: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -516,12 +569,15 @@ class SessionState:
             "command_failed": self.command_failed,
             "note_saved": self.note_saved,
             "stop_reminded": self.stop_reminded,
+            "last_failed_cmd": self.last_failed_cmd,
+            "last_edited_paths": self.last_edited_paths,
         }
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any], session_key: str) -> SessionState:
         sb = raw.get("shown_brief")
         sf = raw.get("shown_files")
+        ep = raw.get("last_edited_paths")
         return cls(
             session_key=session_key,
             shown_brief=dict(sb) if isinstance(sb, dict) else {},
@@ -530,6 +586,8 @@ class SessionState:
             command_failed=bool(raw.get("command_failed", False)),
             note_saved=bool(raw.get("note_saved", False)),
             stop_reminded=bool(raw.get("stop_reminded", False)),
+            last_failed_cmd=raw.get("last_failed_cmd") if isinstance(raw.get("last_failed_cmd"), str) else None,
+            last_edited_paths=[p for p in ep if isinstance(p, str)][:3] if isinstance(ep, list) else [],
         )
 
 
@@ -543,7 +601,7 @@ def update_session_state(
     session_key: str,
     mutator: Callable[[SessionState], Any],
 ) -> tuple[SessionState, Any]:
-    """Locked read-modify-write for per-session state so parallel hooks never lose flags."""
+    """Locked read-modify-write for per-session state."""
     state_path, lock_path = _session_paths(repo, session_key)
     with _file_lock(lock_path):
         state = SessionState(session_key=session_key)
@@ -561,7 +619,6 @@ def update_session_state(
 
 
 def prune_old_sessions(repo: RepoInfo, max_age_seconds: int = 14 * 86400) -> None:
-    """Best-effort cleanup of stale session files older than max_age_seconds."""
     if not repo.sessions_dir.is_dir():
         return
     cutoff = time.time() - max_age_seconds

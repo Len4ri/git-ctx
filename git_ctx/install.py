@@ -1,4 +1,4 @@
-"""Surgical, idempotent Claude Code and Codex hook installation, uninstallation, and diagnostics."""
+"""Surgical, idempotent Claude Code (project + --user) and Codex hook installation, uninstallation, and diagnostics."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -20,10 +21,9 @@ from .store import atomic_write_bytes, atomic_write_json, load_all_notes
 
 try:
     import tomllib  # Python 3.11+ stdlib
-except ImportError:  # pragma: no cover - Python 3.10 fallback
+except ImportError:  # pragma: no cover
     tomllib = None  # type: ignore[assignment]
 
-# Matches quoted or unquoted paths containing spaces, e.g. `'/path with space/git-ctx' hook claude`
 _HOOK_MARKER_RE = re.compile(r"(?:git-ctx|git_ctx)['\"]?\s+hook\s+(claude|codex)\b")
 _CODEX_TOML_BEGIN = "# --- git-ctx:begin ---"
 _CODEX_TOML_END = "# --- git-ctx:end ---"
@@ -31,16 +31,20 @@ _HOOK_TIMEOUT_SECONDS = 10
 
 
 def resolve_git_ctx_command() -> str:
-    """Return a stable command prefix to invoke git-ctx inside hook subshells."""
+    """Return a stable command prefix to invoke git-ctx inside hook subshells.
+
+    Prefers keeping symlink paths on PATH (e.g. ~/.local/bin/git-ctx) instead of dereferencing
+    so moving the clone and updating the symlink never breaks installed repo hooks.
+    """
+    on_path = shutil.which("git-ctx")
+    if on_path and os.access(on_path, os.X_OK):
+        return shlex.quote(str(Path(on_path).absolute()))
+
     argv0 = sys.argv[0] if sys.argv else ""
     if argv0 and Path(argv0).name == "git-ctx":
-        resolved = Path(argv0).resolve()
-        if resolved.is_file() and os.access(resolved, os.X_OK):
-            return shlex.quote(str(resolved))
-
-    on_path = shutil.which("git-ctx")
-    if on_path:
-        return shlex.quote(str(Path(on_path).resolve()))
+        p0 = Path(argv0).absolute()
+        if p0.is_file() and os.access(p0, os.X_OK):
+            return shlex.quote(str(p0))
 
     pkg_root = Path(__file__).resolve().parent.parent
     local_bin = pkg_root / "bin" / "git-ctx"
@@ -61,7 +65,6 @@ def _is_git_ctx_hook_cmd(hook_obj: Any, client: str) -> bool:
 
 
 def _strip_git_ctx_hooks_from_list(entries: list[Any], client: str) -> list[Any]:
-    """Surgically remove only git-ctx command objects, preserving any user hooks in the same matcher group."""
     cleaned: list[Any] = []
     for entry in entries:
         if not isinstance(entry, dict) or not isinstance(entry.get("hooks"), list):
@@ -75,10 +78,17 @@ def _strip_git_ctx_hooks_from_list(entries: list[Any], client: str) -> list[Any]
     return cleaned
 
 
-def _desired_claude_hooks(cmd_prefix: str) -> dict[str, list[dict[str, Any]]]:
-    hook_cmd = {"type": "command", "command": f"{cmd_prefix} hook claude", "timeout": _HOOK_TIMEOUT_SECONDS}
+def _desired_claude_hooks(cmd_prefix: str, *, user_level: bool = False) -> dict[str, list[dict[str, Any]]]:
+    suffix = " --user" if user_level else ""
+    hook_cmd = {"type": "command", "command": f"{cmd_prefix} hook claude{suffix}", "timeout": _HOOK_TIMEOUT_SECONDS}
     return {
         "SessionStart": [{"hooks": [dict(hook_cmd)]}],
+        "PreToolUse": [
+            {
+                "matcher": "Edit|Write|MultiEdit",
+                "hooks": [dict(hook_cmd)],
+            }
+        ],
         "PostToolUse": [
             {
                 "matcher": "Read|Edit|Write|MultiEdit|NotebookEdit|Bash",
@@ -183,7 +193,6 @@ def _parse_toml_strict(text: str, label: str) -> dict[str, Any]:
 
 
 def _read_global_codex_writable_roots() -> list[str]:
-    """Read user's global Codex writable_roots so project config does not clobber them."""
     if tomllib is None:
         return []
     codex_home = Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex"))
@@ -201,11 +210,6 @@ def _read_global_codex_writable_roots() -> list[str]:
 
 
 def _update_codex_config_toml(existing_text: str, ctx_dir: Path) -> str:
-    """Safely and idempotently add writable_roots for <git-common-dir>/ctx in .codex/config.toml.
-
-    Preserves global Codex writable_roots and validates both input and output with `tomllib`.
-    Refuses to guess if an existing user `[sandbox_workspace_write]` table has complex syntax.
-    """
     _parse_toml_strict(existing_text, ".codex/config.toml")
 
     block_re = re.compile(
@@ -222,7 +226,6 @@ def _update_codex_config_toml(existing_text: str, ctx_dir: Path) -> str:
         if r not in desired_roots:
             desired_roots.append(r)
 
-    # Check if user already configured sandbox_workspace_write outside our managed block.
     if "sandbox_workspace_write" in cleaned_parsed:
         sw = cleaned_parsed["sandbox_workspace_write"]
         existing_roots = sw.get("writable_roots", []) if isinstance(sw, dict) else []
@@ -241,7 +244,6 @@ def _update_codex_config_toml(existing_text: str, ctx_dir: Path) -> str:
         f"{_CODEX_TOML_END}\n"
     )
     candidate = f"{cleaned}\n\n{block}" if cleaned else block
-    # Validate generated TOML before returning!
     parsed_out = _parse_toml_strict(candidate, "generated .codex/config.toml")
     if tomllib is not None:
         out_roots = parsed_out.get("sandbox_workspace_write", {}).get("writable_roots", [])
@@ -262,30 +264,55 @@ def _remove_codex_config_toml(existing_text: str) -> str:
     return ""
 
 
-def install_client(repo: RepoInfo, client: str, dry_run: bool = False, cmd_override: str | None = None) -> list[str]:
-    """Install hooks (and Codex sandbox config) for claude or codex. Returns summary lines."""
+def _user_claude_settings_path() -> Path:
+    claude_dir = Path(os.environ.get("CLAUDE_CONFIG_DIR") or (Path.home() / ".claude"))
+    return claude_dir / "settings.json"
+
+
+def install_client(
+    repo: RepoInfo | None,
+    client: str,
+    dry_run: bool = False,
+    cmd_override: str | None = None,
+    user_level: bool = False,
+) -> list[str]:
+    """Install hooks for claude (project or --user) or codex (project)."""
     if client not in ("claude", "codex"):
         raise ValidationError(
             f"unsupported client '{client}'; expected 'claude' or 'codex'",
             example="git ctx install claude",
+        )
+    if user_level and client != "claude":
+        raise ValidationError(
+            "`--user` installation is currently supported only for `claude` (Codex requires per-repo `writable_roots`)",
+            example="git ctx install claude --user",
         )
 
     cmd_prefix = cmd_override or resolve_git_ctx_command()
     messages: list[str] = []
 
     if client == "claude":
-        target = repo.root / ".claude" / "settings.local.json"
+        if user_level:
+            target = _user_claude_settings_path()
+        else:
+            assert repo is not None
+            target = repo.root / ".claude" / "settings.local.json"
         existing = _read_json_file(target)
-        merged = _merge_hooks_config(existing, _desired_claude_hooks(cmd_prefix), "claude")
+        merged = _merge_hooks_config(existing, _desired_claude_hooks(cmd_prefix, user_level=user_level), "claude")
         if dry_run:
             messages.append(f"[dry-run] would update {target}:")
             messages.append(json.dumps(merged, indent=2, ensure_ascii=False))
         else:
             atomic_write_json(target, merged, follow_symlink=True)
-            messages.append(f"Installed Claude Code hooks into {target}")
+            scope_lbl = "user-level (all repos & worktrees, silent when no notes)" if user_level else "project-level"
+            messages.append(f"Installed {scope_lbl} Claude Code hooks into {target}")
+            if not user_level:
+                messages.append(
+                    "Note: `.claude/settings.local.json` holds machine-local paths — add it to `.git/info/exclude` if untracked."
+                )
         return messages
 
-    # Codex
+    assert repo is not None
     hooks_path = repo.root / ".codex" / "hooks.json"
     existing_hooks = _read_json_file(hooks_path)
     merged_hooks = _merge_hooks_config(existing_hooks, _desired_codex_hooks(cmd_prefix), "codex")
@@ -316,17 +343,24 @@ def install_client(repo: RepoInfo, client: str, dry_run: bool = False, cmd_overr
     return messages
 
 
-def uninstall_client(repo: RepoInfo, client: str, dry_run: bool = False) -> list[str]:
-    """Remove only git-ctx entries from Claude or Codex config files."""
+def uninstall_client(
+    repo: RepoInfo | None,
+    client: str,
+    dry_run: bool = False,
+    user_level: bool = False,
+) -> list[str]:
+    """Remove only git-ctx entries from Claude (project or --user) or Codex config files."""
     if client not in ("claude", "codex"):
         raise ValidationError(
             f"unsupported client '{client}'; expected 'claude' or 'codex'",
             example="git ctx uninstall claude",
         )
+    if user_level and client != "claude":
+        raise ValidationError("`--user` uninstallation is supported only for `claude`")
 
     messages: list[str] = []
     if client == "claude":
-        target = repo.root / ".claude" / "settings.local.json"
+        target = _user_claude_settings_path() if user_level else (repo.root / ".claude" / "settings.local.json")  # type: ignore[union-attr]
         if not target.exists():
             return [f"Nothing to uninstall: {target} does not exist"]
         existing = _read_json_file(target)
@@ -335,7 +369,7 @@ def uninstall_client(repo: RepoInfo, client: str, dry_run: bool = False) -> list
             messages.append(f"[dry-run] would update {target}:")
             messages.append(json.dumps(updated, indent=2, ensure_ascii=False))
         else:
-            if not updated and not target.is_symlink():
+            if not updated and not target.is_symlink() and not user_level:
                 target.unlink()
                 messages.append(f"Removed empty {target}")
             else:
@@ -343,6 +377,7 @@ def uninstall_client(repo: RepoInfo, client: str, dry_run: bool = False) -> list
                 messages.append(f"Removed git-ctx hooks from {target}")
         return messages
 
+    assert repo is not None
     hooks_path = repo.root / ".codex" / "hooks.json"
     toml_path = repo.root / ".codex" / "config.toml"
     if hooks_path.exists():
@@ -419,7 +454,7 @@ def _codex_toml_has_writable_root(toml_path: Path, ctx_dir: Path) -> bool:
 
 
 def run_doctor(repo: RepoInfo) -> tuple[int, list[str]]:
-    """Run environment, store, and honest client hook/sandbox diagnostics."""
+    """Run environment, store, and honest client hook/sandbox diagnostics without leaving side-effect dirs."""
     lines: list[str] = []
     ok = True
 
@@ -430,11 +465,11 @@ def run_doctor(repo: RepoInfo) -> tuple[int, list[str]]:
     lines.append(f"Executable:    {resolve_git_ctx_command()}")
     lines.append(f"Python:        {sys.version.split()[0]}")
 
+    probe_dir = repo.private_ctx_dir if repo.private_ctx_dir.exists() else repo.common_dir
     try:
-        repo.private_notes_dir.mkdir(parents=True, exist_ok=True)
-        probe = repo.private_ctx_dir / ".doctor-probe"
-        probe.write_text("ok", encoding="utf-8")
-        probe.unlink()
+        fd, tmp_name = tempfile.mkstemp(prefix=".doctor-probe-", dir=str(probe_dir))
+        os.close(fd)
+        os.unlink(tmp_name)
         lines.append(f"[OK]   Private store writable: {repo.private_notes_dir}")
     except OSError as exc:
         ok = False
@@ -450,9 +485,13 @@ def run_doctor(repo: RepoInfo) -> tuple[int, list[str]]:
     for w in loaded.warnings:
         lines.append(f"[WARN] {w}")
 
-    claude_path = repo.root / ".claude" / "settings.local.json"
-    c_ok, c_msg = _has_installed_hooks(claude_path, "claude")
-    lines.append(f"[{'OK' if c_ok else 'INFO'}] Claude Code hooks ({claude_path.relative_to(repo.root)}): {c_msg}")
+    claude_proj = repo.root / ".claude" / "settings.local.json"
+    c_ok, c_msg = _has_installed_hooks(claude_proj, "claude")
+    lines.append(f"[{'OK' if c_ok else 'INFO'}] Claude Code project hooks ({claude_proj.relative_to(repo.root)}): {c_msg}")
+
+    claude_user = _user_claude_settings_path()
+    cu_ok, cu_msg = _has_installed_hooks(claude_user, "claude")
+    lines.append(f"[{'OK' if cu_ok else 'INFO'}] Claude Code user hooks ({claude_user}): {cu_msg}")
 
     codex_hooks = repo.root / ".codex" / "hooks.json"
     codex_toml = repo.root / ".codex" / "config.toml"
@@ -467,7 +506,6 @@ def run_doctor(repo: RepoInfo) -> tuple[int, list[str]]:
         f"{'configured' if has_root else 'not configured'}"
     )
 
-    # Run an honest sandbox write check using actual configured roots (no injected override).
     if shutil.which("codex") and (x_ok or has_root):
         probe_file = repo.private_ctx_dir / ".codex-sandbox-probe"
         cmd = [
@@ -478,7 +516,7 @@ def run_doctor(repo: RepoInfo) -> tuple[int, list[str]]:
             "--",
             sys.executable,
             "-c",
-            f"import pathlib; p = pathlib.Path({str(probe_file)!r}); p.write_text('ok'); p.unlink()",
+            f"import pathlib; p = pathlib.Path({str(probe_file)!r}); p.parent.mkdir(parents=True, exist_ok=True); p.write_text('ok'); p.unlink()",
         ]
         try:
             proc = subprocess.run(

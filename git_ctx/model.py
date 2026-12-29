@@ -63,7 +63,7 @@ def ensure_valid_utf8(value: str, field_name: str, as_validation: bool = True) -
 
 
 def validate_glob_syntax(pattern: str) -> str | None:
-    """Validate glob bracket expressions and return an error message if invalid, else None."""
+    """Validate glob bracket expressions (supporting backslash-escaped `\\[`) and return error if invalid."""
     if not pattern or "\x00" in pattern:
         return "glob pattern cannot be empty or contain NUL"
     try:
@@ -73,6 +73,9 @@ def validate_glob_syntax(pattern: str) -> str | None:
     i = 0
     n = len(pattern)
     while i < n:
+        if pattern[i] == "\\" and i + 1 < n:
+            i += 2
+            continue
         if pattern[i] == "[":
             j = i + 1
             if j < n and pattern[j] in ("!", "^"):
@@ -103,6 +106,10 @@ class Span:
     start_hint: int
     sha256: str
     head: str | None = None
+    tail: str | None = None
+    ws_sha256: str | None = None
+    ws_head: str | None = None
+    ws_tail: str | None = None
     occurrences: int = 1
 
     def to_dict(self) -> dict[str, Any]:
@@ -113,6 +120,14 @@ class Span:
         }
         if self.head:
             d["head"] = self.head
+        if self.tail:
+            d["tail"] = self.tail
+        if self.ws_sha256:
+            d["ws_sha256"] = self.ws_sha256
+        if self.ws_head:
+            d["ws_head"] = self.ws_head
+        if self.ws_tail:
+            d["ws_tail"] = self.ws_tail
         if self.occurrences != 1:
             d["occurrences"] = self.occurrences
         return d
@@ -130,15 +145,32 @@ class Span:
             raise ValueError("span.start_hint must be a positive integer")
         if not isinstance(sha256, str) or len(sha256) != 64:
             raise ValueError("span.sha256 must be a 64-char hex digest")
-        head = raw.get("head")
-        if head is not None:
-            if not isinstance(head, str):
-                raise ValueError("span.head must be a string")
-            ensure_valid_utf8(head, "span.head", as_validation=False)
+
+        def _opt_hash(key: str, expected_len: int | None = None) -> str | None:
+            val = raw.get(key)
+            if val is None:
+                return None
+            if not isinstance(val, str):
+                raise ValueError(f"span.{key} must be a string")
+            ensure_valid_utf8(val, f"span.{key}", as_validation=False)
+            if expected_len is not None and len(val) != expected_len:
+                raise ValueError(f"span.{key} must be {expected_len} chars")
+            return val
+
         occ = raw.get("occurrences", 1)
         if not isinstance(occ, int) or isinstance(occ, bool) or occ < 1:
             occ = 1
-        return cls(lines=lines, start_hint=start_hint, sha256=sha256, head=head, occurrences=occ)
+        return cls(
+            lines=lines,
+            start_hint=start_hint,
+            sha256=sha256,
+            head=_opt_hash("head"),
+            tail=_opt_hash("tail"),
+            ws_sha256=_opt_hash("ws_sha256", 64),
+            ws_head=_opt_hash("ws_head"),
+            ws_tail=_opt_hash("ws_tail"),
+            occurrences=occ,
+        )
 
 
 @dataclass
