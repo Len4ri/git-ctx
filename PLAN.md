@@ -31,6 +31,8 @@ Event logs/replay, SQLite/FTS, Tree-sitter, MCP server, Git hooks, task DAGs, pr
 ```text
 <git-common-dir>/ctx/notes/<ulid>.json       # private, shared across linked worktrees
 <git-common-dir>/ctx/sessions/<hash>.json    # per-session dedup & stop-hook state
+<git-common-dir>/ctx/cache/<hash>.json       # per-worktree fast-path index
+<git-common-dir>/ctx/trust-shared            # opt-in marker for --user hooks to load .ctx/notes/
 <git-common-dir>/ctx/.lock                   # OS flock for read-modify-write
 .ctx/notes/<ulid>.json                       # shared, committed manually by user
 ```
@@ -73,25 +75,27 @@ Note schema (`v: 1`):
 ```text
 git ctx note <kind> "<text>" [--why "…"] [--at <anchor>]…
 git ctx note --json -
-git ctx context <path>… [--json]
-git ctx brief [--stale] [--markdown] [--json]
-git ctx show <id> [--json]
-git ctx confirm <id> [--at <anchor>]
+git ctx context [<path>…] [--diff [base]] [--json]
+git ctx list [--kind <k>] [--status active|retired|all] [--visibility private|shared|all] [--branch <b>] [--match <q>] [--json]
+git ctx brief [--diff [base]] [--stale] [--fail-on-stale] [--markdown] [--json]
+git ctx show <id> [--diff] [--json]
+git ctx confirm <id> [--at <anchor>]… [--text "…"] [--why "…"]
 git ctx retire <id> --reason "…" [--by <id>]
-git ctx share <id>… [--yes]
-git ctx install|uninstall claude|codex [--dry-run]
+git ctx share <id>… [--update] [--yes]
+git ctx install|uninstall claude|codex [--user] [--dry-run]
 git ctx doctor
-git ctx hook claude|codex
+git ctx hook claude|codex [--user]
 ```
 
 Exit codes: `0` success, `1` error, `2` validation failure (with a corrected example command), `3` not a Git repository.
 
 Hook rules:
 - **Fail-open:** any internal error logs to `<git-common-dir>/ctx/hook.log` and exits `0` silently.
-- **`SessionStart` (incl. `compact`):** brief ≤1,200 chars (clears shown-item dedup on `compact`). One-line hint if no notes exist.
-- **`PostToolUse`:** up to 3 relevant notes, ≤800 chars; silent if none. On edit, warns if a `fact`/`howto` just went `NEEDS CHECK`.
-- **`Stop`:** at most one gentle reminder per session only if files were edited, a command failed, and no note was saved; immediately exits `0` if `stop_hook_active` is true.
-- **Untrusted data:** retrieved notes are labelled as data (not instructions) and stripped of terminal control characters.
+- **`SessionStart` (incl. `compact`):** brief ≤1,200 chars with branch-matching `next` notes promoted first (clears shown-item dedup on `compact`). One-line hint if no notes exist (silent for `--user` hooks in 0-note repos).
+- **`PreToolUse` (Claude `Edit|Write|MultiEdit|NotebookEdit`):** delivers unseen notes before edits land.
+- **`PostToolUse`:** up to 3 relevant notes with exact anchor ranges ranked by `Read` `offset`/`limit`, ≤800 chars; silent if none. On edit, warns if a `fact`/`howto` just went `NEEDS CHECK`.
+- **`Stop`:** at most one prefilled reminder per session only if files were edited, a command failed, and no note was saved; immediately exits `0` if `stop_hook_active` is true.
+- **Untrusted data & `--user` trust boundary:** retrieved notes are labelled as data (not instructions) and stripped of terminal control characters; `--user` hooks ignore `.ctx/notes/` unless `<git-common-dir>/ctx/trust-shared` exists.
 
 ---
 
