@@ -1,7 +1,3 @@
-<p align="left">
-  <img src="assets/icon.svg" width="56" height="56" alt="git-ctx">
-</p>
-
 # git-ctx
 
 **When an agent opens or edits a file, it sees the two or three things that were expensive to learn there — and whether that code has changed since.**
@@ -188,6 +184,6 @@ In a live `claude -p` Gate D run (`--reps 1`, 20 trials across 5 hidden-test sce
 
 ---
 
-## Specification & archive
+## Specification
 
-The concise current specification is in [PLAN.md](PLAN.md); earlier exploratory specs are archived in [docs/archive/](docs/archive/).
+The concise current specification is in [PLAN.md](PLAN.md).

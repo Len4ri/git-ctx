@@ -2,7 +2,7 @@
 
 > When an agent opens or edits a file, it sees the two or three things that were expensive to learn there, and whether that code has changed since.
 
-Previous long-form design documents are archived in [docs/archive/](docs/archive/). This document is the closed implementation specification.
+This document is the closed implementation specification.
 
 ---
 
