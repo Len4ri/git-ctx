@@ -638,7 +638,13 @@ class TestV012FixesAndV02Features(unittest.TestCase):
         (claude_dir / "settings.local.json").unlink()
 
         # M1: GIT_TEST_ASSUME_DIFFERENT_OWNER causes fast discovery to defer to git ownership check.
-        env_owner = {**os.environ, "GIT_TEST_ASSUME_DIFFERENT_OWNER": "1"}
+        # Isolate from global/system gitconfig (GitHub Actions sets `safe.directory = *` globally).
+        env_owner = {
+            **os.environ,
+            "GIT_TEST_ASSUME_DIFFERENT_OWNER": "1",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_NOSYSTEM": "1",
+        }
         hook_res = run_cli(
             self.repo,
             "hook",
