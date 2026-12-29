@@ -586,8 +586,10 @@ class TestV012FixesAndV02Features(unittest.TestCase):
         self.assertEqual(shared_after_retire["text"], "Clean shared fact")
         self.assertNotIn("hunter2secret99", json.dumps(shared_after_retire))
 
-        # M4/B2: Wider linear-time secret scanner catches quoted passphrases, SECRET_KEY, DB_PASS, etc.,
-        # without false positives on type annotations, indexing, or prose, and stays fast on large base64.
+        # M4/B2/R1: Wider linear-time secret scanner catches prefixed/camelCase vars, quoted passphrases,
+        # SECRET_KEY, DB_PASS, etc., without false positives on types/indexing/prose, and stays fast on 10KB.
+        from git_ctx.store import redact_secrets
+
         for secret_sample in (
             'DB_PASSWORD="p@ssw0rd!2024"',
             'DB_PASSWORD="correct horse battery"',
@@ -599,6 +601,13 @@ class TestV012FixesAndV02Features(unittest.TestCase):
             "AUTH_TOKEN=abcdef123456",
             "token=mysecretvalue99",
             "sk_test_1234567890abcdefghij",
+            "PGPASSWORD=hunter2secret",
+            "MYSQLPASSWORD=hunter2secret",
+            "dbPassword=hunter2secret",
+            'userPassword: "hunter2secret"',
+            'clientSecret: "abcdef123456"',
+            "accessToken=abcdef123456",
+            'apiKey="abcdef123456"',
         ):
             self.assertTrue(scan_secrets(secret_sample), f"expected secret hit for {secret_sample!r}")
         for benign_sample in (
@@ -607,8 +616,10 @@ class TestV012FixesAndV02Features(unittest.TestCase):
             "token = tokens[0]",
             "secret: SecretStr",
             "the token: expires after 30s",
+            "bypass = compute_it",
         ):
             self.assertEqual(scan_secrets(benign_sample), [], f"unexpected false positive for {benign_sample!r}")
+        self.assertEqual(redact_secrets("password=hunter2secret (prod)"), "password=<redacted> (prod)")
 
         import time as _time
         t0 = _time.perf_counter()

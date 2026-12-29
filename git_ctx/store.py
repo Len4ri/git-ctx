@@ -53,7 +53,7 @@ STRONG_SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
 
 # Linear-time heuristic credential assignment pattern — skips type annotations, prose, env lookups, calls & indexing.
 _CRED_ASSIGN_RE = re.compile(
-    r"""(?i)(?<![A-Za-z0-9_])(['"]?)(?:[A-Z0-9_]{0,40}_)?(?:password|passwd|pass|secret(?:[_-]?[A-Z0-9_]{1,24})?|api[_-]?key|(?:auth[_-]?|access[_-]?|refresh[_-]?|api[_-]?)?token|private[_-]?key)\1\s*([:=])\s*(?:(['"])([^'"\n]{6,})\3|()([A-Za-z0-9/+=._!@#$%^&*-]{6,}))(?!\s*[\(\[])"""
+    r"""(?i)(?<![A-Za-z0-9_])(['"]?)(?:[A-Z0-9_]{0,40}_)?(?:[A-Z0-9]{0,20}(?:password|passwd|secret(?:[_-]?[A-Z0-9_]{1,24})?|api[_-]?key|token)|pass|private[_-]?key)\1\s*([:=])\s*(?:(['"])([^'"\n]{6,})\3|()([A-Za-z0-9/+=._!@#$%^&*-]{6,})(?![A-Za-z0-9/+=._!@#$%^&*-]))(?![\(\[])"""
 )
 _BENIGN_CRED_VALUES = frozenset({
     "string", "number", "boolean", "object", "unknown", "optional", "nullable",
