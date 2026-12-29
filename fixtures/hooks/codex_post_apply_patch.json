@@ -1,0 +1,1 @@
+{"session_id":"codex-sess-01","cwd":"/tmp/repo","hook_event_name":"PostToolUse","tool_name":"apply_patch","tool_input":{"command":"*** Begin Patch\n*** Update File: src/auth/client.ts\n@@\n-old\n+new\n*** End Patch"},"tool_response":"patch: completed"}

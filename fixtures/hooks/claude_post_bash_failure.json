@@ -1,0 +1,1 @@
+{"session_id":"0352041e-dc64-473f-8403-fcfc388d47ef","transcript_path":"/tmp/transcript.jsonl","cwd":"/tmp/repo","hook_event_name":"PostToolUseFailure","tool_name":"Bash","tool_input":{"command":"pytest tests/test_auth.py","description":"Run auth tests"},"tool_use_id":"toolu_03","error":"Exit code 1","is_interrupt":false}

@@ -1,0 +1,1 @@
+{"session_id":"codex-sess-01","cwd":"/tmp/repo","hook_event_name":"PostToolUse","tool_name":"Bash","tool_input":{"command":"pytest tests/test_auth.py"},"tool_response":"Process exited with code 1\nAssertionError: refresh loop"}

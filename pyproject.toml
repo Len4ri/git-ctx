@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "git-ctx"
+version = "0.1.0"
+description = "Code-anchored engineering notes with staleness tracking for AI coding agents"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+git-ctx = "git_ctx.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["git_ctx*"]

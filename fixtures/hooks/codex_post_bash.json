@@ -1,0 +1,1 @@
+{"session_id":"codex-sess-01","cwd":"/tmp/repo","hook_event_name":"PostToolUse","tool_name":"Bash","tool_input":{"command":"cat src/auth/client.ts"},"tool_response":"line1()\nline2()\nline3()\nline4()\n"}

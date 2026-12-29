@@ -1,0 +1,1 @@
+{"session_id":"0352041e-dc64-473f-8403-fcfc388d47ef","transcript_path":"/tmp/transcript.jsonl","cwd":"/tmp/repo","hook_event_name":"PostToolUse","tool_name":"Edit","tool_input":{"file_path":"/tmp/repo/src/auth/client.ts","old_string":"old","new_string":"new","replace_all":false},"tool_response":{"filePath":"/tmp/repo/src/auth/client.ts"},"tool_use_id":"toolu_02"}
