@@ -518,6 +518,141 @@ class TestV012FixesAndV02Features(unittest.TestCase):
         (self.repo / "src" / "b.py").unlink()
         self.assertEqual(run_cli(self.repo, "brief", "--fail-on-stale").returncode, 1)
 
+    def test_v021_publish_blockers_h1_h2_and_security_hardening(self) -> None:
+        from git_ctx.install import install_client, run_doctor
+        from git_ctx.model import CtxError
+        from git_ctx.render import sanitize_text
+        from git_ctx.repo import discover_repo
+        from git_ctx.store import scan_secrets
+
+        # H1: Sharing a note anchored to a gitignored .env strips credential-assignment anchor labels!
+        (self.repo / ".gitignore").write_text(".env\n", encoding="utf-8")
+        (self.repo / ".env").write_text("DB_PASSWORD=supersecret99\nHOST=localhost\nPORT=5432\n", encoding="utf-8")
+        run_git(self.repo, "add", ".gitignore")
+        run_git(self.repo, "commit", "-q", "-m", "ignore env")
+        env_note = json.loads(
+            run_cli(self.repo, "note", "fact", "env needs these keys", "--at", ".env:1-3", "--output-json").stdout
+        )
+        sh = run_cli(self.repo, "share", env_note["id"], "--yes")
+        self.assertEqual(sh.returncode, 0, sh.stderr)
+        shared_env_text = (self.repo / ".ctx" / "notes" / f"{env_note['id']}.json").read_text(encoding="utf-8")
+        self.assertNotIn("supersecret99", shared_env_text)
+
+        # H2: Private edit with a secret on another branch NEVER leaks into shared copy on confirm or retire!
+        n2 = json.loads(
+            run_cli(self.repo, "note", "fact", "Clean shared fact", "--at", "src/a.py:1-4", "--output-json").stdout
+        )
+        nid2 = n2["id"]
+        run_git(self.repo, "checkout", "-q", "-b", "shared-branch")
+        self.assertEqual(run_cli(self.repo, "share", nid2, "--yes").returncode, 0)
+        run_git(self.repo, "add", ".ctx/notes")
+        run_git(self.repo, "commit", "-q", "-m", "share note on other branch")
+
+        # Switch to main where .ctx/notes/<nid2>.json does not exist; taint the private copy.
+        run_git(self.repo, "checkout", "-q", "main")
+        self.assertEqual(
+            run_cli(self.repo, "confirm", nid2, "--text", "db password=hunter2secret99").returncode, 0
+        )
+
+        # Switch back to shared-branch: plain confirm must REFUSE to write secret into shared copy!
+        run_git(self.repo, "checkout", "-q", "shared-branch")
+        c_proc = run_cli(self.repo, "confirm", nid2)
+        self.assertEqual(c_proc.returncode, 2)
+        shared_after_confirm = (self.repo / ".ctx" / "notes" / f"{nid2}.json").read_text(encoding="utf-8")
+        self.assertNotIn("hunter2secret99", shared_after_confirm)
+
+        # Plain retire succeeds on shared-branch AND keeps clean shared text (only patches retirement metadata)!
+        r_proc = run_cli(self.repo, "retire", nid2, "--reason", "done")
+        self.assertEqual(r_proc.returncode, 0, r_proc.stderr)
+        shared_after_retire = json.loads((self.repo / ".ctx" / "notes" / f"{nid2}.json").read_text(encoding="utf-8"))
+        self.assertEqual(shared_after_retire["status"], "retired")
+        self.assertEqual(shared_after_retire["text"], "Clean shared fact")
+        self.assertNotIn("hunter2secret99", json.dumps(shared_after_retire))
+
+        # M4: Wider secret scanner catches quoted special chars, AUTH_TOKEN, token=, sk_test_, without type FPs.
+        self.assertTrue(scan_secrets('DB_PASSWORD="p@ssw0rd!2024"'))
+        self.assertTrue(scan_secrets("AUTH_TOKEN=abcdef123456"))
+        self.assertTrue(scan_secrets("token=mysecretvalue99"))
+        self.assertTrue(scan_secrets("sk_test_1234567890abcdefghij"))
+        self.assertEqual(scan_secrets("token: string; password: string;"), [])
+        self.assertEqual(scan_secrets("auth_token = get_token(user)"), [])
+
+        # M2: Project-level install refuses symlink escaping repo.root!
+        outside_cfg = Path(self.td.name) / "fake_global_settings.json"
+        outside_cfg.write_text("{}", encoding="utf-8")
+        claude_dir = self.repo / ".claude"
+        claude_dir.mkdir(exist_ok=True)
+        os.symlink(outside_cfg, claude_dir / "settings.local.json")
+        ri = discover_repo(self.repo)
+        with self.assertRaises(CtxError):
+            install_client(ri, "claude")
+        (claude_dir / "settings.local.json").unlink()
+
+        # M1: GIT_TEST_ASSUME_DIFFERENT_OWNER causes fast discovery to defer to git ownership check.
+        env_owner = {**os.environ, "GIT_TEST_ASSUME_DIFFERENT_OWNER": "1"}
+        hook_res = run_cli(
+            self.repo,
+            "hook",
+            "claude",
+            "--user",
+            stdin_data=json.dumps({
+                "session_id": "owner-check",
+                "cwd": str(self.repo),
+                "hook_event_name": "SessionStart",
+                "source": "startup",
+            }),
+            env=env_owner,
+        )
+        self.assertEqual(hook_res.returncode, 0)
+        self.assertEqual(hook_res.stdout.strip(), "")
+
+        # L10: Non-UTF-8 (LC_ALL=C) stdout still emits valid JSON hook output!
+        env_ascii = {**os.environ, "LC_ALL": "C", "LANG": "C", "PYTHONUTF8": "0"}
+        run_cli(self.repo, "note", "fact", "ASCII locale test", "--at", "src/a.py:1-4")
+        ascii_hook = run_cli(
+            self.repo,
+            "hook",
+            "claude",
+            stdin_data=json.dumps({
+                "session_id": "ascii-locale",
+                "cwd": str(self.repo),
+                "hook_event_name": "PostToolUse",
+                "tool_name": "Read",
+                "tool_input": {"file_path": str(self.repo / "src" / "a.py")},
+            }),
+            env=env_ascii,
+        )
+        self.assertEqual(ascii_hook.returncode, 0)
+        self.assertIn("ASCII locale test", ascii_hook.stdout)
+
+        # L11 & L12: Bidi/zero-width/tag chars stripped, doctor sanitizes warnings & detects missing hook exe.
+        self.assertEqual(sanitize_text("ok\u202ehidden\u200b\U000e0041"), "okhidden")
+        (claude_dir / "settings.local.json").write_text(
+            json.dumps({
+                "hooks": {
+                    "SessionStart": [{"hooks": [{"type": "command", "command": "/nonexistent/git-ctx hook claude"}]}]
+                }
+            }),
+            encoding="utf-8",
+        )
+        _, doc_lines = run_doctor(ri)
+        self.assertTrue(any("command not found" in l for l in doc_lines), doc_lines)
+
+        # L1: Symlinked .git/ctx is rejected on private write and warned on load.
+        td2, repo2 = init_temp_repo()
+        try:
+            outside_priv = Path(td2.name) / "outside_priv_ctx"
+            outside_priv.mkdir()
+            os.symlink(outside_priv, repo2 / ".git" / "ctx")
+            (repo2 / "f.py").write_text("a = 1\nb = 2\nc = 3\n", encoding="utf-8")
+            run_git(repo2, "add", "f.py")
+            run_git(repo2, "commit", "-q", "-m", "init")
+            w_proc = run_cli(repo2, "note", "fact", "should fail", "--at", "f.py:1-3")
+            self.assertEqual(w_proc.returncode, 1)
+            self.assertIn("symlinked private directory", w_proc.stderr)
+        finally:
+            td2.cleanup()
+
 
 if __name__ == "__main__":
     unittest.main()

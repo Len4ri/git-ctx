@@ -72,10 +72,19 @@ def _fast_discover_standard_repo(start: Path) -> RepoInfo | None:
     """Fast-path discovery for standard repos (avoids spawning git subprocesses on hot hook paths)."""
     if os.environ.get("GIT_DIR") or os.environ.get("GIT_WORK_TREE"):
         return None
+    if os.environ.get("GIT_TEST_ASSUME_DIFFERENT_OWNER") == "1":
+        return None
+    euid = os.geteuid() if hasattr(os, "geteuid") else None
     cur = start
     while True:
         dot_git = cur / ".git"
         if dot_git.is_dir():
+            if euid is not None:
+                try:
+                    if dot_git.stat().st_uid != euid or cur.stat().st_uid != euid:
+                        return None
+                except OSError:
+                    return None
             head_file = dot_git / "HEAD"
             if not head_file.is_file():
                 return None
@@ -364,6 +373,27 @@ def assert_safe_shared_dir(repo: RepoInfo, for_write: bool = False) -> None:
             resolved.relative_to(root_resolved)
         except ValueError as exc:
             raise CtxError(f"shared notes directory escapes repository root: {repo.shared_notes_dir}") from exc
+
+
+def assert_safe_private_dir(repo: RepoInfo, for_write: bool = False) -> None:
+    """Ensure <git-common-dir>/ctx and its notes dir are not symlinks and stay inside common_dir."""
+    common_resolved = repo.common_dir.resolve()
+    for d in (repo.private_ctx_dir, repo.private_notes_dir):
+        if d.is_symlink():
+            raise CtxError(f"refusing to use symlinked private directory: {d}")
+        if d.exists():
+            if not d.is_dir():
+                raise CtxError(f"private path is not a directory: {d}")
+            try:
+                d.resolve().relative_to(common_resolved)
+            except ValueError as exc:
+                raise CtxError(f"private directory escapes git common dir: {d}") from exc
+    if for_write:
+        resolved = _resolve_preserving_nonexistent(repo.private_notes_dir)
+        try:
+            resolved.relative_to(common_resolved)
+        except ValueError as exc:
+            raise CtxError(f"private notes directory escapes git common dir: {repo.private_notes_dir}") from exc
 
 
 def _escape_literal_brackets(seg: str) -> str:

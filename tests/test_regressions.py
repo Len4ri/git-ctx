@@ -209,8 +209,9 @@ class TestRegressions(unittest.TestCase):
     # H5: Surgical hook merge, paths with spaces, TOML refusal on conflict, global roots, symlink settings.
     def test_h5_installer_safety(self) -> None:
         ri = discover_repo(self.repo)
-        # 1. Preserve user hook inside the SAME matcher group + symlinked settings.local.json + mode 0644.
-        real_settings = Path(self.td.name) / "shared_claude_settings.json"
+        # 1. Preserve user hook inside the SAME matcher group + in-repo symlinked settings.local.json + mode 0644.
+        real_settings = self.repo / ".claude" / "shared_claude_settings.json"
+        real_settings.parent.mkdir(parents=True, exist_ok=True)
         real_settings.write_text(
             json.dumps({
                 "hooks": {
@@ -229,7 +230,6 @@ class TestRegressions(unittest.TestCase):
         )
         os.chmod(real_settings, 0o644)
         settings_link = self.repo / ".claude" / "settings.local.json"
-        settings_link.parent.mkdir(parents=True)
         os.symlink(real_settings, settings_link)
 
         cmd_with_spaces = "'/path with spaces/git-ctx'"

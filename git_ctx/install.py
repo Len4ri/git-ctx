@@ -15,6 +15,7 @@ from typing import Any
 
 from .anchor import FileCache
 from .model import CtxError, ValidationError
+from .render import sanitize_text
 from .repo import RepoInfo
 from .select import select_for_brief
 from .store import atomic_write_bytes, atomic_write_json, load_all_notes
@@ -265,6 +266,19 @@ def _user_claude_settings_path() -> Path:
     return claude_dir / "settings.json"
 
 
+def _assert_safe_project_config_path(repo: RepoInfo, target: Path) -> None:
+    """Ensure a project-level hook config path (and its parent dir) never symlinks outside repo.root (M2)."""
+    root_resolved = repo.root.resolve()
+    for p in (target.parent, target):
+        if p.exists() or p.is_symlink():
+            try:
+                p.resolve().relative_to(root_resolved)
+            except ValueError as exc:
+                raise CtxError(
+                    f"refusing to write project hook config through symlink escaping repository root: {p}"
+                ) from exc
+
+
 def install_client(
     repo: RepoInfo | None,
     client: str,
@@ -293,6 +307,7 @@ def install_client(
         else:
             assert repo is not None
             target = repo.root / ".claude" / "settings.local.json"
+            _assert_safe_project_config_path(repo, target)
         existing = _read_json_file(target)
         merged = _merge_hooks_config(existing, _desired_claude_hooks(cmd_prefix, user_level=user_level), "claude")
         if dry_run:
@@ -310,10 +325,12 @@ def install_client(
 
     assert repo is not None
     hooks_path = repo.root / ".codex" / "hooks.json"
+    _assert_safe_project_config_path(repo, hooks_path)
     existing_hooks = _read_json_file(hooks_path)
     merged_hooks = _merge_hooks_config(existing_hooks, _desired_codex_hooks(cmd_prefix), "codex")
 
     toml_path = repo.root / ".codex" / "config.toml"
+    _assert_safe_project_config_path(repo, toml_path)
     existing_toml = toml_path.read_text(encoding="utf-8") if toml_path.exists() else ""
     updated_toml = _update_codex_config_toml(existing_toml, repo.private_ctx_dir)
 
@@ -357,6 +374,9 @@ def uninstall_client(
     messages: list[str] = []
     if client == "claude":
         target = _user_claude_settings_path() if user_level else (repo.root / ".claude" / "settings.local.json")  # type: ignore[union-attr]
+        if not user_level:
+            assert repo is not None
+            _assert_safe_project_config_path(repo, target)
         if not target.exists():
             return [f"Nothing to uninstall: {target} does not exist"]
         existing = _read_json_file(target)
@@ -376,6 +396,8 @@ def uninstall_client(
     assert repo is not None
     hooks_path = repo.root / ".codex" / "hooks.json"
     toml_path = repo.root / ".codex" / "config.toml"
+    _assert_safe_project_config_path(repo, hooks_path)
+    _assert_safe_project_config_path(repo, toml_path)
     if hooks_path.exists():
         existing_hooks = _read_json_file(hooks_path)
         updated_hooks = _remove_hooks_config(existing_hooks, "codex")
@@ -409,6 +431,20 @@ def uninstall_client(
     return messages
 
 
+def _hook_command_executable_missing(cmd: str) -> str | None:
+    """Return the missing executable name/path if a hook command's binary cannot be found, else None."""
+    try:
+        tokens = shlex.split(cmd)
+    except ValueError:
+        return None
+    if not tokens:
+        return None
+    exe = tokens[0]
+    if os.path.sep in exe or (os.path.altsep and os.path.altsep in exe):
+        return None if os.path.isfile(exe) and os.access(exe, os.X_OK) else exe
+    return None if shutil.which(exe) else exe
+
+
 def _has_installed_hooks(path: Path, client: str) -> tuple[bool, str]:
     if not path.exists():
         return False, "not installed"
@@ -419,19 +455,28 @@ def _has_installed_hooks(path: Path, client: str) -> tuple[bool, str]:
     hooks = data.get("hooks")
     if not isinstance(hooks, dict):
         return False, "no hooks section"
-    events = [
-        ev
-        for ev, entries in hooks.items()
-        if isinstance(entries, list)
-        and any(
-            isinstance(e, dict)
-            and isinstance(e.get("hooks"), list)
-            and any(_is_git_ctx_hook_cmd(h, client) for h in e["hooks"])
-            for e in entries
-        )
-    ]
+    events: list[str] = []
+    missing_exes: list[str] = []
+    for ev, entries in hooks.items():
+        if not isinstance(entries, list):
+            continue
+        matched_event = False
+        for e in entries:
+            if not isinstance(e, dict) or not isinstance(e.get("hooks"), list):
+                continue
+            for h in e["hooks"]:
+                if _is_git_ctx_hook_cmd(h, client):
+                    matched_event = True
+                    cmd = h.get("command", "") if isinstance(h, dict) else ""
+                    missing = _hook_command_executable_missing(cmd)
+                    if missing and missing not in missing_exes:
+                        missing_exes.append(missing)
+        if matched_event:
+            events.append(ev)
     if not events:
         return False, "git-ctx hooks not present"
+    if missing_exes:
+        return False, f"installed ({', '.join(sorted(events))}) but command not found: {sanitize_text(missing_exes[0])}"
     return True, f"installed ({', '.join(sorted(events))})"
 
 
@@ -479,7 +524,7 @@ def run_doctor(repo: RepoInfo) -> tuple[int, list[str]]:
         f"[OK]   Notes: {priv_count} private, {shared_count} shared, {len(stale)} stale/changed"
     )
     for w in loaded.warnings:
-        lines.append(f"[WARN] {w}")
+        lines.append(f"[WARN] {sanitize_text(w)}")
 
     claude_proj = repo.root / ".claude" / "settings.local.json"
     c_ok, c_msg = _has_installed_hooks(claude_proj, "claude")

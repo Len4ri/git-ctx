@@ -871,7 +871,7 @@ def run_hook_stdin(client: str, *, user_level: bool = False) -> int:
             cwd_hint = Path(payload["cwd"])
         response = process_hook_payload(client, payload, user_level=user_level)
         if response is not None:
-            sys.stdout.write(json.dumps(response, ensure_ascii=False) + "\n")
+            sys.stdout.write(json.dumps(response, ensure_ascii=True) + "\n")
             sys.stdout.flush()
     except Exception as exc:
         _log_hook_error(cwd_hint, exc)

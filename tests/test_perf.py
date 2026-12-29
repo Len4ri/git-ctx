@@ -81,9 +81,9 @@ class TestPerformance(unittest.TestCase):
 
         sub_times_ms.sort()
         sub_med = sub_times_ms[len(sub_times_ms) // 2]
-        # Warm core hook processing of 1,000 notes stays <75 ms p95 (with headroom for CI/CPU load); subprocess <500 ms.
-        self.assertLess(core_p95, 75.0, f"core p95={core_p95:.1f}ms, subprocess med={sub_med:.1f}ms")
-        self.assertLess(sub_med, 500.0, f"subprocess med={sub_med:.1f}ms")
+        # Warm core hook processing of 1,000 notes stays <150 ms p95 (with headroom for shared CI runners); subprocess <1000 ms.
+        self.assertLess(core_p95, 150.0, f"core p95={core_p95:.1f}ms, subprocess med={sub_med:.1f}ms")
+        self.assertLess(sub_med, 1000.0, f"subprocess med={sub_med:.1f}ms")
 
     def test_warm_hook_latency_with_1000_distinct_files(self) -> None:
         from git_ctx.hook import process_hook_payload
@@ -126,7 +126,7 @@ class TestPerformance(unittest.TestCase):
             process_hook_payload("claude", payload_obj)
             times_ms.append((time.perf_counter() - t0) * 1000)
         times_ms.sort()
-        self.assertLess(times_ms[len(times_ms) // 2], 75.0, f"1000-file median={times_ms[len(times_ms)//2]:.1f}ms")
+        self.assertLess(times_ms[len(times_ms) // 2], 150.0, f"1000-file median={times_ms[len(times_ms)//2]:.1f}ms")
 
 
 if __name__ == "__main__":

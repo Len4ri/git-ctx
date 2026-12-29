@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 from .model import (
+    Anchor,
     CtxError,
     MAX_NOTE_FILE_BYTES,
     Note,
@@ -21,7 +22,7 @@ from .model import (
     ValidationError,
     utc_now_iso,
 )
-from .repo import RepoInfo, assert_safe_shared_dir, safe_repo_file
+from .repo import RepoInfo, assert_safe_private_dir, assert_safe_shared_dir, safe_repo_file
 
 try:
     import fcntl
@@ -40,7 +41,7 @@ STRONG_SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("GitHub Token", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}\b")),
     ("GitLab Token", re.compile(r"\bglpat-[A-Za-z0-9_-]{20,}\b")),
     ("Google API Key", re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b")),
-    ("Stripe Secret Key", re.compile(r"\b(?:sk|rk)_live_[0-9A-Za-z]{20,}\b")),
+    ("Stripe Secret Key", re.compile(r"\b(?:sk|rk)_(?:live|test)_[0-9A-Za-z]{20,}\b")),
     ("npm Token", re.compile(r"\bnpm_[A-Za-z0-9]{30,}\b")),
     ("API Secret Key", re.compile(r"\bsk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}\b")),
     ("Slack Token", re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b")),
@@ -52,7 +53,7 @@ STRONG_SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
 
 # Heuristic credential assignment pattern — skips common type annotations, env lookups, and function calls.
 _CRED_ASSIGN_RE = re.compile(
-    r"""(?i)(?:['"]?[A-Z0-9_]*(?:password|passwd|secret|api[_-]?key|access[_-]?token|private[_-]?key|secret[_-]?access[_-]?key)['"]?)\s*[:=]\s*(['"]?)([A-Za-z0-9/+=._-]{6,})\1(?!\s*\()"""
+    r"""(?i)(?:['"]?[A-Z0-9_]*(?:password|passwd|secret|api[_-]?key|(?:auth[_-]?|access[_-]?|refresh[_-]?|api[_-]?)?token|private[_-]?key|secret[_-]?access[_-]?key)['"]?)\s*[:=]\s*(?:(['"])([^\s'"]{6,})\1|()([A-Za-z0-9/+=._!@#$%^&*-]{6,}))(?!\s*\()"""
 )
 _BENIGN_CRED_VALUES = frozenset({
     "string", "number", "boolean", "object", "unknown", "optional", "nullable",
@@ -64,7 +65,8 @@ _BENIGN_CRED_VALUES = frozenset({
 
 def _has_cred_assignment(text: str) -> bool:
     for m in _CRED_ASSIGN_RE.finditer(text):
-        quote, val = m.group(1), m.group(2)
+        quote = m.group(1) if m.group(1) is not None else ""
+        val = m.group(2) if m.group(2) is not None else (m.group(4) or "")
         low = val.lower().rstrip(";,")
         if low in _BENIGN_CRED_VALUES:
             continue
@@ -114,7 +116,12 @@ def redact_secrets(text: str) -> str:
     out = text
     for _, rx in STRONG_SECRET_PATTERNS:
         out = rx.sub("<redacted>", out)
-    out = _CRED_ASSIGN_RE.sub(lambda m: m.group(0).replace(m.group(2), "<redacted>"), out)
+
+    def _sub_cred(m: re.Match[str]) -> str:
+        val = m.group(2) if m.group(2) is not None else (m.group(4) or "")
+        return m.group(0).replace(val, "<redacted>") if val else m.group(0)
+
+    out = _CRED_ASSIGN_RE.sub(_sub_cred, out)
     return out
 
 
@@ -341,12 +348,22 @@ def load_all_notes(
             shared_safe = False
             shared_dir_warning = str(exc)
 
+    private_safe = True
+    private_dir_warning: str | None = None
+    try:
+        assert_safe_private_dir(repo, for_write=False)
+    except CtxError as exc:
+        private_safe = False
+        private_dir_warning = str(exc)
+
     mhash, has_any = _manifest_hash(repo, include_shared=shared_safe)
+    if not private_safe:
+        has_any = False
     if not include_shared:
         mhash = "priv:" + mhash
 
     cpath = repo.cache_file
-    if use_cache and has_any and cpath.is_file():
+    if use_cache and has_any and private_safe and cpath.is_file():
         try:
             with open(cpath, "r", encoding="utf-8") as f:
                 cached = json.load(f)
@@ -385,15 +402,19 @@ def load_all_notes(
                 cached_warnings = list(cached.get("warnings", []))
                 if shared_dir_warning:
                     cached_warnings.insert(0, shared_dir_warning)
+                if private_dir_warning:
+                    cached_warnings.insert(0, private_dir_warning)
                 return LoadResult(notes=cached_notes, warnings=cached_warnings)
         except Exception:
             pass
 
     warnings: list[str] = []
+    if private_dir_warning:
+        warnings.append(private_dir_warning)
     if shared_dir_warning:
         warnings.append(shared_dir_warning)
     shared = _load_dir(repo.shared_notes_dir, "shared", warnings) if shared_safe else []
-    private = _load_dir(repo.private_notes_dir, "private", warnings)
+    private = _load_dir(repo.private_notes_dir, "private", warnings) if private_safe else []
 
     by_id: dict[str, StoredNote] = {}
     for item in shared:
@@ -409,14 +430,24 @@ def load_all_notes(
             by_id[item.note.id] = item
 
     notes = sorted(by_id.values(), key=lambda s: (s.note.created_at, s.note.id))
-    if use_cache and has_any:
-        _write_cache_best_effort(repo, mhash, notes, [w for w in warnings if w != shared_dir_warning])
+    if use_cache and has_any and private_safe:
+        _write_cache_best_effort(
+            repo,
+            mhash,
+            notes,
+            [w for w in warnings if w not in (shared_dir_warning, private_dir_warning)],
+        )
     return LoadResult(notes=notes, warnings=warnings)
 
 
 def repo_trusts_shared_notes(repo: RepoInfo) -> bool:
     """Return True iff the user explicitly opted this clone in to shared notes under --user hooks."""
-    return (repo.private_ctx_dir / "trust-shared").is_file()
+    try:
+        assert_safe_private_dir(repo, for_write=False)
+    except CtxError:
+        return False
+    marker = repo.private_ctx_dir / "trust-shared"
+    return marker.is_file() and not marker.is_symlink()
 
 
 def save_note(repo: RepoInfo, note: Note, visibility: str = "private") -> Path:
@@ -424,6 +455,7 @@ def save_note(repo: RepoInfo, note: Note, visibility: str = "private") -> Path:
 
 
 def save_notes_batch(repo: RepoInfo, notes: list[Note], visibility: str = "private") -> list[Path]:
+    assert_safe_private_dir(repo, for_write=True)
     if visibility == "shared":
         assert_safe_shared_dir(repo, for_write=True)
         target_dir = repo.shared_notes_dir
@@ -470,6 +502,25 @@ def resolve_note_by_id(repo: RepoInfo, id_query: str) -> StoredNote:
     return _resolve_in_list(loaded.notes, id_query)
 
 
+def _sanitized_shared_anchors(anchors: list[Anchor]) -> list[Anchor]:
+    """Strip anchor labels that look like credential assignments so gitignored secrets cannot leak on share (H1)."""
+    out: list[Anchor] = []
+    for a in anchors:
+        label = a.label
+        if label and scan_secrets(label, include_assignments=True):
+            label = None
+        out.append(
+            Anchor(
+                kind=a.kind,
+                path=a.path,
+                span=a.span,
+                sha256=a.sha256,
+                label=label,
+            )
+        )
+    return out
+
+
 def _sanitized_shared_copy(note: Note) -> Note:
     return Note(
         v=note.v,
@@ -477,7 +528,7 @@ def _sanitized_shared_copy(note: Note) -> Note:
         kind=note.kind,
         text=note.text,
         why=note.why,
-        anchors=list(note.anchors),
+        anchors=_sanitized_shared_anchors(note.anchors),
         status=note.status,
         retired_reason=note.retired_reason,
         superseded_by=note.superseded_by,
@@ -490,6 +541,18 @@ def _sanitized_shared_copy(note: Note) -> Note:
     )
 
 
+def _load_single_note_file(path: Path) -> Note | None:
+    try:
+        if path.is_symlink() or not path.is_file():
+            return None
+        if path.stat().st_size > MAX_NOTE_FILE_BYTES:
+            return None
+        with open(path, "r", encoding="utf-8") as f:
+            return Note.from_dict(json.load(f))
+    except Exception:
+        return None
+
+
 def mutate_note(
     repo: RepoInfo,
     id_query: str,
@@ -498,35 +561,38 @@ def mutate_note(
     is_retire: bool = False,
 ) -> StoredNote:
     """Atomic locked RMW on a note, syncing both shared & private copies and blocking newly introduced secrets."""
+    assert_safe_private_dir(repo, for_write=True)
     with store_lock(repo):
         loaded = load_all_notes(repo, use_cache=False)
         stored = _resolve_in_list(loaded.notes, id_query)
         shared_path = repo.shared_notes_dir / f"{stored.note.id}.json"
         private_path = repo.private_notes_dir / f"{stored.note.id}.json"
         has_shared = shared_path.is_file() and not shared_path.is_symlink()
+        existing_shared: Note | None = None
         if stored.visibility == "shared" or has_shared:
             assert_safe_shared_dir(repo, for_write=True)
+            existing_shared = _load_single_note_file(shared_path) if has_shared else None
 
-        old_text = stored.note.text
-        old_why = stored.note.why
-        old_anchors = [a.to_dict() for a in stored.note.anchors]
         mutator(stored)
 
-        # Scan every field changed by this mutation and block on ANY secret hit (Opus M8 / security).
-        # On retire, only scan retired_reason so an already-tainted shared note can ALWAYS be retired.
+        # Compare against the EXISTING shared file (not just the in-memory private copy) so an
+        # unscanned private edit from another branch can never slip into `.ctx/notes/` (H2).
         if stored.visibility == "shared" or has_shared:
             hits_to_block: list[str] = []
             if is_retire:
                 hits_to_block = scan_secrets(stored.note.retired_reason or "", include_assignments=True)
             else:
                 changed_authored: list[str] = []
-                if stored.note.text != old_text:
+                if existing_shared is None or stored.note.text != existing_shared.text:
                     changed_authored.append(stored.note.text)
-                if stored.note.why != old_why and stored.note.why:
+                if stored.note.why and (existing_shared is None or stored.note.why != existing_shared.why):
                     changed_authored.append(stored.note.why)
+                if stored.note.branch and (existing_shared is None or stored.note.branch != existing_shared.branch):
+                    changed_authored.append(stored.note.branch)
                 if changed_authored:
                     hits_to_block.extend(scan_secrets("\n".join(changed_authored), include_assignments=True))
-                if [a.to_dict() for a in stored.note.anchors] != old_anchors:
+                old_shared_anchors = [a.to_dict() for a in existing_shared.anchors] if existing_shared else None
+                if old_shared_anchors is None or [a.to_dict() for a in stored.note.anchors] != old_shared_anchors:
                     anchor_parts = [p for a in stored.note.anchors for p in (a.path, a.label or "") if p]
                     for h in scan_secrets("\n".join(anchor_parts), include_assignments=False):
                         if h not in hits_to_block:
@@ -536,16 +602,29 @@ def mutate_note(
                     f"refusing to write possible secret into shared note {stored.note.id} ({', '.join(hits_to_block)})",
                 )
 
-        stored.note.updated_at = utc_now_iso()
-        if stored.path == shared_path:
-            atomic_write_json(shared_path, _sanitized_shared_copy(stored.note).to_dict())
-        else:
-            atomic_write_json(stored.path, stored.note.to_dict())
+        now_iso = utc_now_iso()
+        stored.note.updated_at = now_iso
 
-        if stored.path != private_path and private_path.is_file() and not private_path.is_symlink():
-            atomic_write_json(private_path, stored.note.to_dict())
-        elif stored.path != shared_path and has_shared:
-            atomic_write_json(shared_path, _sanitized_shared_copy(stored.note).to_dict())
+        if is_retire and existing_shared is not None and has_shared:
+            # Patch ONLY retirement metadata on the shared copy so private edits never leak into `.ctx/notes/`.
+            existing_shared.status = stored.note.status
+            existing_shared.retired_reason = stored.note.retired_reason
+            existing_shared.superseded_by = stored.note.superseded_by
+            existing_shared.updated_at = now_iso
+            atomic_write_json(shared_path, _sanitized_shared_copy(existing_shared).to_dict())
+            if stored.path == private_path or (private_path.is_file() and not private_path.is_symlink()):
+                atomic_write_json(private_path, stored.note.to_dict())
+        else:
+            if stored.path == shared_path:
+                atomic_write_json(shared_path, _sanitized_shared_copy(stored.note).to_dict())
+            else:
+                atomic_write_json(stored.path, stored.note.to_dict())
+
+            if stored.path != private_path and private_path.is_file() and not private_path.is_symlink():
+                atomic_write_json(private_path, stored.note.to_dict())
+            elif stored.path != shared_path and has_shared:
+                atomic_write_json(shared_path, _sanitized_shared_copy(stored.note).to_dict())
+
         _invalidate_cache(repo)
         return stored
 

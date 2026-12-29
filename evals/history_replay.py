@@ -23,6 +23,7 @@ from git_ctx.anchor import (
     MIN_SPAN_NONBLANK_LINES,
     _line_head_hash,
     _sha256_text,
+    dedent_span_lines,
     find_span_in_lines,
     split_lines_lf,
 )
@@ -106,7 +107,7 @@ def run_replay(
             chunk = lines[start_idx : start_idx + win]
             if sum(1 for l in chunk if l.strip()) < MIN_SPAN_NONBLANK_LINES:
                 continue
-            ws_chunk = [l.strip() for l in chunk]
+            ws_chunk = dedent_span_lines(chunk)
             span = Span(
                 lines=win,
                 start_hint=start_idx + 1,

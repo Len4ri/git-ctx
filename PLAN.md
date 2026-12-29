@@ -91,7 +91,7 @@ Exit codes: `0` success, `1` error, `2` validation failure (with a corrected exa
 
 Hook rules:
 - **Fail-open:** any internal error logs to `<git-common-dir>/ctx/hook.log` and exits `0` silently.
-- **`SessionStart` (incl. `compact`):** brief ≤1,200 chars with branch-matching `next` notes promoted first (clears shown-item dedup on `compact`). One-line hint if no notes exist (silent for `--user` hooks in 0-note repos).
+- **`SessionStart` (incl. `compact`):** brief ≤1,200 chars with branch-matching `next` notes promoted right after `NEEDS CHECK` notes (clears shown-item dedup on `compact`). One-line hint if no notes exist (silent for `--user` hooks in 0-note repos).
 - **`PreToolUse` (Claude `Edit|Write|MultiEdit|NotebookEdit`):** delivers unseen notes before edits land.
 - **`PostToolUse`:** up to 3 relevant notes with exact anchor ranges ranked by `Read` `offset`/`limit`, ≤800 chars; silent if none. On edit, warns if a `fact`/`howto` just went `NEEDS CHECK`.
 - **`Stop`:** at most one prefilled reminder per session only if files were edited, a command failed, and no note was saved; immediately exits `0` if `stop_hook_active` is true.
