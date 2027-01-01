@@ -1,4 +1,4 @@
-"""Surgical, idempotent Claude Code (project + --user) and Codex hook installation, uninstallation, and diagnostics."""
+"""Surgical, idempotent hook and AGENTS.md installation, uninstallation, and diagnostics across coding clients."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ from typing import Any
 from .anchor import FileCache
 from .model import CtxError, ValidationError
 from .render import sanitize_text
-from .repo import RepoInfo
+from .repo import RepoInfo, _resolve_preserving_nonexistent
 from .select import select_for_brief
 from .store import atomic_write_bytes, atomic_write_json, load_all_notes
 
@@ -25,10 +25,31 @@ try:
 except ImportError:  # pragma: no cover
     tomllib = None  # type: ignore[assignment]
 
-_HOOK_MARKER_RE = re.compile(r"(?:git-ctx|git_ctx)['\"]?\s+hook\s+(claude|codex)\b")
+INSTALL_CLIENTS = ("claude", "codex", "antigravity", "cursor", "gemini", "agents")
+USER_LEVEL_CLIENTS = ("claude", "antigravity", "cursor", "gemini")
+
+_HOOK_MARKER_RE = re.compile(r"(?:git-ctx|git_ctx)['\"]?\s+hook\s+(claude|codex|antigravity|cursor|gemini)\b")
 _CODEX_TOML_BEGIN = "# --- git-ctx:begin ---"
 _CODEX_TOML_END = "# --- git-ctx:end ---"
+_AGENTS_MD_BEGIN = "<!-- git-ctx:begin -->"
+_AGENTS_MD_END = "<!-- git-ctx:end -->"
 _HOOK_TIMEOUT_SECONDS = 10
+_HOOK_TIMEOUT_MS = 10000
+
+_AGENTS_MD_SNIPPET = f"""{_AGENTS_MD_BEGIN}
+## git-ctx (Code-Anchored Engineering Notes)
+
+This repository uses `git-ctx` for private, code-anchored engineering notes.
+
+- At the start of a task (or when working on unfamiliar modules), run `git ctx brief` or `git ctx context <path>...` to see non-obvious gotchas and dead ends for those files.
+- When a note is flagged `NEEDS CHECK`, verify it against the current code and run `git ctx confirm <id> [--at <path:start-end>] [--text "..."]` or `git ctx retire <id> --reason "..."`.
+- When you discover a non-obvious failure/dead end, subtle invariant, or deliberate trade-off, record it (anchored to a >=3-line span whenever possible):
+  ```bash
+  git ctx note <dead_end|decision|fact|howto|next> "<concise takeaway>" [--why "<reason / observed result>"] [--at <path:start-end>]
+  ```
+- Keep notes private by default (do not run `git ctx share` or create `.ctx/` unless asked). Stay quiet on routine edits and never store secrets.
+{_AGENTS_MD_END}
+"""
 
 
 def resolve_git_ctx_command() -> str:
@@ -64,6 +85,8 @@ def _is_git_ctx_hook_cmd(hook_obj: Any, client: str) -> bool:
 def _strip_git_ctx_hooks_from_list(entries: list[Any], client: str) -> list[Any]:
     cleaned: list[Any] = []
     for entry in entries:
+        if _is_git_ctx_hook_cmd(entry, client):
+            continue
         if not isinstance(entry, dict) or not isinstance(entry.get("hooks"), list):
             cleaned.append(entry)
             continue
@@ -111,12 +134,65 @@ def _desired_codex_hooks(cmd_prefix: str) -> dict[str, list[dict[str, Any]]]:
     }
 
 
+def _desired_antigravity_hook_spec(cmd_prefix: str, *, user_level: bool = False) -> dict[str, Any]:
+    suffix = " --user" if user_level else ""
+    handler = {"type": "command", "command": f"{cmd_prefix} hook antigravity{suffix}", "timeout": _HOOK_TIMEOUT_SECONDS}
+    tool_matcher = (
+        "read_file|view_file|edit_file|write_file|replace_file_content|"
+        "multi_replace_file_content|write_to_file|run_command"
+    )
+    return {
+        "SessionStart": [dict(handler)],
+        "PostToolUse": [{"matcher": tool_matcher, "hooks": [dict(handler)]}],
+        "PreInvocation": [dict(handler)],
+        "Stop": [dict(handler)],
+    }
+
+
+def _desired_cursor_hooks(cmd_prefix: str, *, user_level: bool = False) -> dict[str, list[dict[str, Any]]]:
+    suffix = " --user" if user_level else ""
+    entry = {"command": f"{cmd_prefix} hook cursor{suffix}"}
+    return {
+        "sessionStart": [dict(entry)],
+        "postToolUse": [dict(entry)],
+        "postToolUseFailure": [dict(entry)],
+        "afterFileEdit": [dict(entry)],
+        "stop": [dict(entry)],
+    }
+
+
+def _desired_gemini_hooks(cmd_prefix: str, *, user_level: bool = False) -> dict[str, list[dict[str, Any]]]:
+    suffix = " --user" if user_level else ""
+    hook_cmd = {
+        "name": "git-ctx",
+        "type": "command",
+        "command": f"{cmd_prefix} hook gemini{suffix}",
+        "timeout": _HOOK_TIMEOUT_MS,
+    }
+    return {
+        "SessionStart": [{"matcher": "*", "hooks": [dict(hook_cmd)]}],
+        "AfterTool": [
+            {
+                "matcher": "read_file|write_file|replace|run_shell_command",
+                "hooks": [dict(hook_cmd)],
+            }
+        ],
+        "AfterAgent": [{"matcher": "*", "hooks": [dict(hook_cmd)]}],
+    }
+
+
 def _merge_hooks_config(
     existing: dict[str, Any],
     desired: dict[str, list[dict[str, Any]]],
     client: str,
+    *,
+    extra_top_level: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    merged = json.loads(json.dumps(existing))
+    # Strip any prior git-ctx hooks across ALL events for `client` so upgrades drop deprecated events cleanly.
+    merged = _remove_hooks_config(existing, client)
+    if extra_top_level:
+        for k, v in extra_top_level.items():
+            merged.setdefault(k, v)
     hooks_obj = merged.get("hooks")
     if hooks_obj is None:
         hooks_obj = {}
@@ -128,7 +204,7 @@ def _merge_hooks_config(
         if current_list is None:
             filtered: list[Any] = []
         elif isinstance(current_list, list):
-            filtered = _strip_git_ctx_hooks_from_list(current_list, client)
+            filtered = list(current_list)
         else:
             raise CtxError(f"existing hooks.{event_name} is not a list")
         filtered.extend(new_entries)
@@ -158,6 +234,8 @@ def _remove_hooks_config(existing: dict[str, Any], client: str) -> dict[str, Any
         hooks_obj.pop(ev, None)
     if not hooks_obj:
         updated.pop("hooks", None)
+    if client == "cursor" and set(updated.keys()) == {"version"}:
+        updated.clear()
     return updated
 
 
@@ -261,22 +339,119 @@ def _remove_codex_config_toml(existing_text: str) -> str:
     return ""
 
 
+def _assert_balanced_agents_markers(text: str) -> None:
+    """Refuse to rewrite AGENTS.md when begin/end markers are unbalanced so user text is never deleted (M3)."""
+    begins = [m.start() for m in re.finditer(re.escape(_AGENTS_MD_BEGIN), text)]
+    ends = [m.start() for m in re.finditer(re.escape(_AGENTS_MD_END), text)]
+    if len(begins) != len(ends) or any(e < b for b, e in zip(begins, ends)):
+        raise CtxError(
+            "unbalanced `<!-- git-ctx:begin -->` / `<!-- git-ctx:end -->` markers; "
+            "please fix them manually before running install/uninstall"
+        )
+
+
+def _update_agents_md(existing_text: str) -> str:
+    _assert_balanced_agents_markers(existing_text)
+    eol = "\r\n" if "\r\n" in existing_text else "\n"
+    normalized = existing_text.replace("\r\n", "\n")
+    block_re = re.compile(
+        rf"\n*{re.escape(_AGENTS_MD_BEGIN)}.*?{re.escape(_AGENTS_MD_END)}\n*",
+        re.DOTALL,
+    )
+    cleaned = block_re.sub("\n\n", normalized).strip("\n")
+    out = f"{cleaned}\n\n{_AGENTS_MD_SNIPPET}" if cleaned else _AGENTS_MD_SNIPPET
+    return out.replace("\n", eol) if eol == "\r\n" else out
+
+
+def _remove_agents_md(existing_text: str) -> str:
+    _assert_balanced_agents_markers(existing_text)
+    eol = "\r\n" if "\r\n" in existing_text else "\n"
+    normalized = existing_text.replace("\r\n", "\n")
+    block_re = re.compile(
+        rf"\n*{re.escape(_AGENTS_MD_BEGIN)}.*?{re.escape(_AGENTS_MD_END)}\n*",
+        re.DOTALL,
+    )
+    updated = block_re.sub("\n\n", normalized).strip("\n")
+    if not updated:
+        return ""
+    out = updated + "\n"
+    return out.replace("\n", eol) if eol == "\r\n" else out
+
+
 def _user_claude_settings_path() -> Path:
     claude_dir = Path(os.environ.get("CLAUDE_CONFIG_DIR") or (Path.home() / ".claude"))
     return claude_dir / "settings.json"
 
 
+def _user_antigravity_hooks_path() -> Path:
+    agy_dir = Path(os.environ.get("ANTIGRAVITY_CONFIG_DIR") or (Path.home() / ".gemini" / "config"))
+    return agy_dir / "hooks.json"
+
+
+def _user_cursor_hooks_path() -> Path:
+    cursor_dir = Path(os.environ.get("CURSOR_CONFIG_DIR") or (Path.home() / ".cursor"))
+    return cursor_dir / "hooks.json"
+
+
+def _user_gemini_settings_path() -> Path:
+    gemini_dir = Path(os.environ.get("GEMINI_CONFIG_DIR") or (Path.home() / ".gemini"))
+    return gemini_dir / "settings.json"
+
+
 def _assert_safe_project_config_path(repo: RepoInfo, target: Path) -> None:
-    """Ensure a project-level hook config path (and its parent dir) never symlinks outside repo.root (M2)."""
+    """Ensure a project-level config path (and its ancestors up to repo.root) never symlinks outside repo.root (M2)."""
     root_resolved = repo.root.resolve()
-    for p in (target.parent, target):
+    cur = target
+    checked: list[Path] = []
+    while True:
+        checked.append(cur)
+        if cur == repo.root or cur.parent == cur:
+            break
+        cur = cur.parent
+    for p in checked:
         if p.exists() or p.is_symlink():
             try:
                 p.resolve().relative_to(root_resolved)
             except ValueError as exc:
                 raise CtxError(
-                    f"refusing to write project hook config through symlink escaping repository root: {p}"
+                    f"refusing to write project config through symlink escaping repository root: {p}"
                 ) from exc
+
+
+def _resolve_agents_target(repo: RepoInfo, file_override: str | None) -> Path:
+    if file_override is not None and not file_override.strip():
+        raise ValidationError(
+            "`--file` cannot be empty; provide a repository-relative path (e.g. `AGENTS.md`)",
+            example="git ctx install agents --file AGENTS.md",
+        )
+    rel = (file_override or "AGENTS.md").strip()
+    if Path(rel).is_absolute():
+        raise ValidationError(
+            "`--file` must be a repository-relative path (e.g. `AGENTS.md` or `CLAUDE.local.md`)",
+            example="git ctx install agents --file AGENTS.md",
+        )
+    parts = Path(rel).parts
+    if not parts or any(p == ".." for p in parts) or any(p.lower() in (".git", ".ctx") for p in parts):
+        raise ValidationError(f"invalid `--file` target: {rel!r}")
+    target = repo.root / rel
+    _assert_safe_project_config_path(repo, target)
+
+    # Also resolve through symlinks and reject anything targeting the real Git dir or `.git`/`.ctx` components (Opus M).
+    root_resolved = repo.root.resolve()
+    resolved = _resolve_preserving_nonexistent(target)
+    try:
+        resolved_rel = resolved.relative_to(root_resolved)
+    except ValueError as exc:
+        raise CtxError(f"refusing to write agent instructions outside repository root: {target}") from exc
+    if any(p.lower() in (".git", ".ctx") for p in resolved_rel.parts):
+        raise CtxError(f"refusing to write agent instructions into .git or .ctx: {target}")
+    for protected_dir in (repo.git_dir.resolve(), repo.common_dir.resolve()):
+        try:
+            resolved.relative_to(protected_dir)
+            raise CtxError(f"refusing to write agent instructions inside git directory: {target}")
+        except ValueError:
+            pass
+    return target
 
 
 def install_client(
@@ -285,21 +460,40 @@ def install_client(
     dry_run: bool = False,
     cmd_override: str | None = None,
     user_level: bool = False,
+    file_override: str | None = None,
 ) -> list[str]:
-    """Install hooks for claude (project or --user) or codex (project)."""
-    if client not in ("claude", "codex"):
+    """Install hooks (claude/codex/antigravity/cursor/gemini) or universal AGENTS.md instructions (`agents`)."""
+    if client not in INSTALL_CLIENTS:
         raise ValidationError(
-            f"unsupported client '{client}'; expected 'claude' or 'codex'",
+            f"unsupported client '{client}'; expected one of: {', '.join(INSTALL_CLIENTS)}",
             example="git ctx install claude",
         )
-    if user_level and client != "claude":
+    if user_level and client not in USER_LEVEL_CLIENTS:
         raise ValidationError(
-            "`--user` installation is currently supported only for `claude` (Codex requires per-repo `writable_roots`)",
+            f"`--user` installation is supported for: {', '.join(USER_LEVEL_CLIENTS)}",
             example="git ctx install claude --user",
         )
+    if file_override and client != "agents":
+        raise ValidationError("`--file` is only supported with `git ctx install agents`")
 
     cmd_prefix = cmd_override or resolve_git_ctx_command()
     messages: list[str] = []
+
+    if client == "agents":
+        assert repo is not None
+        target = _resolve_agents_target(repo, file_override)
+        existing_md = target.read_bytes().decode("utf-8") if target.exists() else ""
+        updated_md = _update_agents_md(existing_md)
+        if dry_run:
+            messages.append(f"[dry-run] would update {target}:")
+            messages.append(updated_md.rstrip())
+        else:
+            atomic_write_bytes(target, updated_md.encode("utf-8"), fsync=True, follow_symlink=True)
+            messages.append(f"Installed universal git-ctx agent instructions into {target}")
+            messages.append(
+                "Works with Grok CLI, Aider, Windsurf, OpenCode, Copilot, Cursor, Codex, and Antigravity."
+            )
+        return messages
 
     if client == "claude":
         if user_level:
@@ -323,6 +517,79 @@ def install_client(
                 )
         return messages
 
+    if client == "antigravity":
+        if user_level:
+            target = _user_antigravity_hooks_path()
+        else:
+            assert repo is not None
+            target = repo.root / ".agents" / "hooks.json"
+            _assert_safe_project_config_path(repo, target)
+        existing = _read_json_file(target)
+        merged = json.loads(json.dumps(existing))
+        merged["git-ctx"] = _desired_antigravity_hook_spec(cmd_prefix, user_level=user_level)
+        if dry_run:
+            messages.append(f"[dry-run] would update {target}:")
+            messages.append(json.dumps(merged, indent=2, ensure_ascii=False))
+        else:
+            atomic_write_json(target, merged, follow_symlink=True)
+            scope_lbl = "user-level (all repos, silent when no notes)" if user_level else "project-level"
+            messages.append(f"Installed {scope_lbl} Antigravity hooks into {target}")
+            if not user_level:
+                messages.append(
+                    "Note: `.agents/hooks.json` holds machine-local paths — add it to `.git/info/exclude` if you want it private."
+                )
+        return messages
+
+    if client == "cursor":
+        if user_level:
+            target = _user_cursor_hooks_path()
+        else:
+            assert repo is not None
+            target = repo.root / ".cursor" / "hooks.json"
+            _assert_safe_project_config_path(repo, target)
+        existing = _read_json_file(target)
+        merged = _merge_hooks_config(
+            existing,
+            _desired_cursor_hooks(cmd_prefix, user_level=user_level),
+            "cursor",
+            extra_top_level={"version": 1},
+        )
+        if dry_run:
+            messages.append(f"[dry-run] would update {target}:")
+            messages.append(json.dumps(merged, indent=2, ensure_ascii=False))
+        else:
+            atomic_write_json(target, merged, follow_symlink=True)
+            scope_lbl = "user-level (all repos, silent when no notes)" if user_level else "project-level"
+            messages.append(f"Installed {scope_lbl} Cursor hooks into {target}")
+            if not user_level:
+                messages.append(
+                    "Note: `.cursor/hooks.json` holds machine-local paths — add it to `.git/info/exclude` if you want it private."
+                )
+        return messages
+
+    if client == "gemini":
+        if user_level:
+            target = _user_gemini_settings_path()
+        else:
+            assert repo is not None
+            target = repo.root / ".gemini" / "settings.json"
+            _assert_safe_project_config_path(repo, target)
+        existing = _read_json_file(target)
+        merged = _merge_hooks_config(existing, _desired_gemini_hooks(cmd_prefix, user_level=user_level), "gemini")
+        if dry_run:
+            messages.append(f"[dry-run] would update {target}:")
+            messages.append(json.dumps(merged, indent=2, ensure_ascii=False))
+        else:
+            atomic_write_json(target, merged, follow_symlink=True)
+            scope_lbl = "user-level (all repos, silent when no notes)" if user_level else "project-level"
+            messages.append(f"Installed {scope_lbl} Gemini CLI hooks into {target}")
+            if not user_level:
+                messages.append(
+                    "Note: `.gemini/settings.json` holds machine-local paths — add it to `.git/info/exclude` if you want it private."
+                )
+        return messages
+
+    # Codex (project-local hooks.json + writable_roots in config.toml)
     assert repo is not None
     hooks_path = repo.root / ".codex" / "hooks.json"
     _assert_safe_project_config_path(repo, hooks_path)
@@ -361,26 +628,52 @@ def uninstall_client(
     client: str,
     dry_run: bool = False,
     user_level: bool = False,
+    file_override: str | None = None,
 ) -> list[str]:
-    """Remove only git-ctx entries from Claude (project or --user) or Codex config files."""
-    if client not in ("claude", "codex"):
+    """Remove only git-ctx entries from client hook configs or AGENTS.md."""
+    if client not in INSTALL_CLIENTS:
         raise ValidationError(
-            f"unsupported client '{client}'; expected 'claude' or 'codex'",
+            f"unsupported client '{client}'; expected one of: {', '.join(INSTALL_CLIENTS)}",
             example="git ctx uninstall claude",
         )
-    if user_level and client != "claude":
-        raise ValidationError("`--user` uninstallation is supported only for `claude`")
+    if user_level and client not in USER_LEVEL_CLIENTS:
+        raise ValidationError(f"`--user` uninstallation is supported for: {', '.join(USER_LEVEL_CLIENTS)}")
+    if file_override and client != "agents":
+        raise ValidationError("`--file` is only supported with `git ctx uninstall agents`")
 
     messages: list[str] = []
-    if client == "claude":
-        target = _user_claude_settings_path() if user_level else (repo.root / ".claude" / "settings.local.json")  # type: ignore[union-attr]
+
+    if client == "agents":
+        assert repo is not None
+        target = _resolve_agents_target(repo, file_override)
+        if not target.exists():
+            return [f"Nothing to uninstall: {target} does not exist"]
+        existing_md = target.read_bytes().decode("utf-8")
+        if _AGENTS_MD_BEGIN not in existing_md and _AGENTS_MD_END not in existing_md:
+            return [f"Nothing to uninstall: no git-ctx block found in {target}"]
+        updated_md = _remove_agents_md(existing_md)
+        if dry_run:
+            messages.append(f"[dry-run] would update {target}:")
+            messages.append(updated_md.rstrip() or "(empty - would remove)")
+        else:
+            if not updated_md.strip() and not target.is_symlink():
+                target.unlink()
+                messages.append(f"Removed empty {target}")
+            else:
+                atomic_write_bytes(target, updated_md.encode("utf-8"), fsync=True, follow_symlink=True)
+                messages.append(f"Removed git-ctx block from {target}")
+        return messages
+
+    if client == "antigravity":
+        target = _user_antigravity_hooks_path() if user_level else (repo.root / ".agents" / "hooks.json")  # type: ignore[union-attr]
         if not user_level:
             assert repo is not None
             _assert_safe_project_config_path(repo, target)
         if not target.exists():
             return [f"Nothing to uninstall: {target} does not exist"]
         existing = _read_json_file(target)
-        updated = _remove_hooks_config(existing, "claude")
+        updated = json.loads(json.dumps(existing))
+        updated.pop("git-ctx", None)
         if dry_run:
             messages.append(f"[dry-run] would update {target}:")
             messages.append(json.dumps(updated, indent=2, ensure_ascii=False))
@@ -393,6 +686,33 @@ def uninstall_client(
                 messages.append(f"Removed git-ctx hooks from {target}")
         return messages
 
+    if client in ("claude", "cursor", "gemini"):
+        if client == "claude":
+            target = _user_claude_settings_path() if user_level else (repo.root / ".claude" / "settings.local.json")  # type: ignore[union-attr]
+        elif client == "cursor":
+            target = _user_cursor_hooks_path() if user_level else (repo.root / ".cursor" / "hooks.json")  # type: ignore[union-attr]
+        else:
+            target = _user_gemini_settings_path() if user_level else (repo.root / ".gemini" / "settings.json")  # type: ignore[union-attr]
+        if not user_level:
+            assert repo is not None
+            _assert_safe_project_config_path(repo, target)
+        if not target.exists():
+            return [f"Nothing to uninstall: {target} does not exist"]
+        existing = _read_json_file(target)
+        updated = _remove_hooks_config(existing, client)
+        if dry_run:
+            messages.append(f"[dry-run] would update {target}:")
+            messages.append(json.dumps(updated, indent=2, ensure_ascii=False))
+        else:
+            if not updated and not target.is_symlink() and not user_level:
+                target.unlink()
+                messages.append(f"Removed empty {target}")
+            else:
+                atomic_write_json(target, updated, follow_symlink=True)
+                messages.append(f"Removed git-ctx hooks from {target}")
+        return messages
+
+    # Codex
     assert repo is not None
     hooks_path = repo.root / ".codex" / "hooks.json"
     toml_path = repo.root / ".codex" / "config.toml"
@@ -452,27 +772,58 @@ def _has_installed_hooks(path: Path, client: str) -> tuple[bool, str]:
         data = _read_json_file(path)
     except CtxError as exc:
         return False, f"invalid JSON ({exc})"
-    hooks = data.get("hooks")
-    if not isinstance(hooks, dict):
-        return False, "no hooks section"
+
     events: list[str] = []
     missing_exes: list[str] = []
-    for ev, entries in hooks.items():
-        if not isinstance(entries, list):
-            continue
-        matched_event = False
-        for e in entries:
-            if not isinstance(e, dict) or not isinstance(e.get("hooks"), list):
+
+    if client == "antigravity":
+        for spec in data.values():
+            if not isinstance(spec, dict) or spec.get("enabled", True) is False:
                 continue
-            for h in e["hooks"]:
-                if _is_git_ctx_hook_cmd(h, client):
+            for ev, entries in spec.items():
+                if not isinstance(entries, list):
+                    continue
+                matched_event = False
+                for e in entries:
+                    if _is_git_ctx_hook_cmd(e, "antigravity"):
+                        matched_event = True
+                        missing = _hook_command_executable_missing(e.get("command", ""))
+                        if missing and missing not in missing_exes:
+                            missing_exes.append(missing)
+                    elif isinstance(e, dict) and isinstance(e.get("hooks"), list):
+                        for h in e["hooks"]:
+                            if _is_git_ctx_hook_cmd(h, "antigravity"):
+                                matched_event = True
+                                missing = _hook_command_executable_missing(h.get("command", ""))
+                                if missing and missing not in missing_exes:
+                                    missing_exes.append(missing)
+                if matched_event and ev not in events:
+                    events.append(ev)
+    else:
+        hooks = data.get("hooks")
+        if not isinstance(hooks, dict):
+            return False, "no hooks section"
+        for ev, entries in hooks.items():
+            if not isinstance(entries, list):
+                continue
+            matched_event = False
+            for e in entries:
+                if _is_git_ctx_hook_cmd(e, client):
                     matched_event = True
-                    cmd = h.get("command", "") if isinstance(h, dict) else ""
-                    missing = _hook_command_executable_missing(cmd)
+                    missing = _hook_command_executable_missing(e.get("command", ""))
                     if missing and missing not in missing_exes:
                         missing_exes.append(missing)
-        if matched_event:
-            events.append(ev)
+                elif isinstance(e, dict) and isinstance(e.get("hooks"), list):
+                    for h in e["hooks"]:
+                        if _is_git_ctx_hook_cmd(h, client):
+                            matched_event = True
+                            cmd = h.get("command", "") if isinstance(h, dict) else ""
+                            missing = _hook_command_executable_missing(cmd)
+                            if missing and missing not in missing_exes:
+                                missing_exes.append(missing)
+            if matched_event:
+                events.append(ev)
+
     if not events:
         return False, "git-ctx hooks not present"
     if missing_exes:
@@ -546,6 +897,25 @@ def run_doctor(repo: RepoInfo) -> tuple[int, list[str]]:
         f"[{'OK' if has_root else 'INFO'}] Codex writable_roots for {repo.private_ctx_dir}: "
         f"{'configured' if has_root else 'not configured'}"
     )
+
+    for label, path, client_id in (
+        ("Antigravity project hooks", repo.root / ".agents" / "hooks.json", "antigravity"),
+        ("Antigravity user hooks", _user_antigravity_hooks_path(), "antigravity"),
+        ("Cursor project hooks", repo.root / ".cursor" / "hooks.json", "cursor"),
+        ("Cursor user hooks", _user_cursor_hooks_path(), "cursor"),
+        ("Gemini CLI project hooks", repo.root / ".gemini" / "settings.json", "gemini"),
+        ("Gemini CLI user hooks", _user_gemini_settings_path(), "gemini"),
+    ):
+        h_ok, h_msg = _has_installed_hooks(path, client_id)
+        if h_ok or path.exists():
+            display_path = path.relative_to(repo.root) if str(path).startswith(str(repo.root) + os.sep) else path
+            lines.append(f"[{'OK' if h_ok else 'INFO'}] {label} ({display_path}): {h_msg}")
+
+    agents_md = repo.root / "AGENTS.md"
+    if agents_md.is_file():
+        has_snippet = _AGENTS_MD_BEGIN in agents_md.read_text(encoding="utf-8", errors="replace")
+        if has_snippet:
+            lines.append("[OK]   Universal AGENTS.md instructions: installed")
 
     if shutil.which("codex") and (x_ok or has_root):
         probe_file = repo.private_ctx_dir / ".codex-sandbox-probe"

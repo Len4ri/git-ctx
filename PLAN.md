@@ -18,8 +18,8 @@ This document is the closed implementation specification.
   - `dead_end`, `decision` → still shown normally with `(code changed since)`.
   - `next` → branch-scoped, no staleness.
   - Missing anchor → omitted from automatic delivery, surfaced in `brief --stale`.
-- **CLI commands:** `note`, `context` (with `--diff`), `brief` (with `--diff`, `--stale`, `--fail-on-stale`, `--markdown`), `list`, `show` (with `--diff`), `confirm` (with `--text`, `--why`), `retire`, `share` (with `--update`), `install`/`uninstall` (project or `claude --user`), `doctor`, `hook`.
-- **Hooks:** Claude Code (`SessionStart`, `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `Stop`) and Codex (`SessionStart`, `PostToolUse`, `Stop`), fail-open, silent by default, session-deduplicated; `--user` global hooks stay silent in repos with 0 private notes and ignore untrusted `.ctx/notes/` unless opted in via `<git-common-dir>/ctx/trust-shared`.
+- **CLI commands:** `note`, `context` (with `--diff`), `brief` (with `--diff`, `--stale`, `--fail-on-stale`, `--markdown`), `list`, `show` (with `--diff`), `confirm` (with `--text`, `--why`), `retire`, `share` (with `--update`), `install`/`uninstall` (`claude|codex|antigravity|cursor|gemini|agents`, `--user`, `--file`), `doctor`, `hook`.
+- **Hooks:** Native hooks for Claude Code, Codex, Antigravity (`SessionStart`, `PostToolUse` → `PreInvocation`, `Stop`), Cursor (`sessionStart`, `postToolUse`, `postToolUseFailure`, `afterFileEdit`, `stop`), and Gemini CLI (`SessionStart`, `AfterTool`, `AfterAgent`), plus universal `AGENTS.md` instructions (`install agents`) for any other coding agent. All hooks are fail-open, silent by default, session-deduplicated; `--user` global hooks stay silent in repos with 0 private notes and ignore untrusted `.ctx/notes/` unless opted in via `<git-common-dir>/ctx/trust-shared`.
 
 ### Explicitly excluded
 Event logs/replay, SQLite/FTS, Tree-sitter, MCP server, Git hooks, task DAGs, presence/overlap tracking, `publish` ID projection, `--trusted-ref`, `diff`, `why`, `failed`, `migrate`, `run`, LLM distillation/revalidation.
@@ -82,9 +82,9 @@ git ctx show <id> [--diff] [--json]
 git ctx confirm <id> [--at <anchor>]… [--text "…"] [--why "…"]
 git ctx retire <id> --reason "…" [--by <id>]
 git ctx share <id>… [--update] [--yes]
-git ctx install|uninstall claude|codex [--user] [--dry-run]
+git ctx install|uninstall claude|codex|antigravity|cursor|gemini|agents [--user] [--file <path>] [--dry-run]
 git ctx doctor
-git ctx hook claude|codex [--user]
+git ctx hook claude|codex|antigravity|cursor|gemini [--user]
 ```
 
 Exit codes: `0` success, `1` error, `2` validation failure (with a corrected example command), `3` not a Git repository.

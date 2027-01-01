@@ -2,12 +2,12 @@
 
 **When an agent opens or edits a file, it sees the two or three things that were expensive to learn there — and whether that code has changed since.**
 
-`git-ctx` is a zero-dependency **Python 3.11+** CLI that stores short engineering notes (`dead_end`, `decision`, `fact`, `howto`, `next`) anchored to code spans, files, or globs, automatically detects when anchored code changes or moves, and delivers just-in-time context to **Claude Code** and **Codex** via native hooks.
+`git-ctx` is a zero-dependency **Python 3.11+** CLI that stores short engineering notes (`dead_end`, `decision`, `fact`, `howto`, `next`) anchored to code spans, files, or globs, automatically detects when anchored code changes or moves, and delivers just-in-time context to **Claude Code**, **Codex**, **Antigravity**, **Cursor**, **Gemini CLI**, and any other coding agent (Grok CLI, Aider, Windsurf, OpenCode, Copilot, etc.) via native hooks or a universal `AGENTS.md` block.
 
 - **Zero dependencies, zero build step:** pure Python 3.11+ standard library + Git. No SQLite, no Tree-sitter, no background daemon, no MCP server.
 - **Private by default, shared across worktrees:** notes live in `<git-common-dir>/ctx/notes/` without dirtying your working tree; opt in per note to `.ctx/notes/` for PR review.
 - **Kind-aware staleness:** `fact` and `howto` flip to `NEEDS CHECK` when their anchored code changes; `dead_end` and `decision` stay visible with `(code changed since)`.
-- **Safe global install:** `git ctx install claude --user` stays completely silent in repos with no notes and never auto-loads untrusted `.ctx/notes/` from cloned repositories.
+- **Safe global install:** `--user` hooks (`claude`, `antigravity`, `cursor`, `gemini`) stay completely silent in repos with no notes and never auto-load untrusted `.ctx/notes/` from cloned repositories.
 
 ---
 
@@ -54,16 +54,25 @@ ln -sf "$(pwd)/bin/git-ctx" ~/.local/bin/git-ctx
 pip install -e .
 ```
 
-Install hooks once globally (Claude Code) or per repository:
+Install native hooks (globally with `--user`, or per repository) or universal `AGENTS.md` instructions for any coding agent:
 
 ```bash
-# Claude Code — global install in ~/.claude/settings.json
-# Silent in repos with 0 private notes; ignores untrusted .ctx/notes/ by default
-git ctx install claude --user
+# Native hooks — global install (silent in repos with 0 private notes; ignores untrusted .ctx/notes/)
+git ctx install claude --user       # ~/.claude/settings.json
+git ctx install antigravity --user  # ~/.gemini/config/hooks.json
+git ctx install cursor --user       # ~/.cursor/hooks.json
+git ctx install gemini --user       # ~/.gemini/settings.json
 
-# Or project-local installs
-git ctx install claude          # writes .claude/settings.local.json
-git ctx install codex           # writes .codex/hooks.json + writable_roots
+# Native hooks — project-local install
+git ctx install claude              # .claude/settings.local.json
+git ctx install codex               # .codex/hooks.json + writable_roots
+git ctx install antigravity         # .agents/hooks.json
+git ctx install cursor              # .cursor/hooks.json
+git ctx install gemini              # .gemini/settings.json
+
+# Universal fallback for Grok CLI, Aider, Windsurf, OpenCode, Copilot, or any agent
+git ctx install agents              # surgical <!-- git-ctx:begin --> block in AGENTS.md
+git ctx install agents --file CLAUDE.local.md  # or any repo-relative instruction file
 
 # Verify installation, PATH, Git, and hook health
 git ctx doctor
@@ -143,16 +152,16 @@ Notes whose anchored file was deleted are omitted from automatic hook delivery a
 
 All hooks are **fail-open** (internal errors log to `<git-common-dir>/ctx/hook.log` and exit `0` silently):
 
-- **`SessionStart` (incl. `compact`):** delivers a brief (≤1,200 chars) with branch-matching `next` notes promoted right after `NEEDS CHECK` notes; resets per-session dedup on compaction.
+- **`SessionStart` / `sessionStart` (incl. `compact`):** delivers a brief (≤1,200 chars) with branch-matching `next` notes promoted right after `NEEDS CHECK` notes; resets per-session dedup on compaction.
 - **`PreToolUse` (Claude Code `Edit|Write|MultiEdit|NotebookEdit`):** delivers unseen notes *before* an edit lands.
-- **`PostToolUse` (`Read`, `Edit`, `Write`, `Bash`, Codex `apply_patch`):** delivers up to 3 notes with exact resolved line ranges ranked by `Read` `offset`/`limit` proximity (≤800 chars, session-deduplicated). Warns immediately if an edit just invalidated a `fact`/`howto`.
-- **`Stop`:** emits at most one prefilled save reminder per session, and only when files were edited, a command failed, and no note was saved (guarded by `stop_hook_active`).
+- **`PostToolUse` / `postToolUse` / `AfterTool` (plus Antigravity `PreInvocation` drain & Cursor `afterFileEdit`):** delivers up to 3 notes with exact resolved line ranges ranked by read range proximity (≤800 chars, session-deduplicated). Warns immediately if an edit just invalidated a `fact`/`howto`.
+- **`Stop` / `stop` / `AfterAgent` (plus `PostToolUseFailure` / `postToolUseFailure` tracking):** emits at most one prefilled save reminder per session, and only when repo files were edited, a command failed, and no note was saved (guarded by client loop flags).
 
 ---
 
 ## Security & trust model
 
-- **Untrusted repositories cannot inject prompts via `--user` hooks:** global hooks (`git ctx install claude --user`) load **only private notes** by default. Shared `.ctx/notes/*.json` files in a cloned repo are ignored unless you either run project-level `git ctx install claude` or explicitly opt that repo in outside the working tree:
+- **Untrusted repositories cannot inject prompts via `--user` hooks:** global hooks (`git ctx install <claude|antigravity|cursor|gemini> --user`) load **only private notes** by default. Shared `.ctx/notes/*.json` files in a cloned repo are ignored unless you either install project-level hooks or explicitly opt that repo in outside the working tree:
   ```bash
   mkdir -p "$(git rev-parse --git-common-dir)/ctx" && touch "$(git rev-parse --git-common-dir)/ctx/trust-shared"
   ```
@@ -165,7 +174,7 @@ All hooks are **fail-open** (internal errors log to `<git-common-dir>/ctx/hook.l
 ## Verification & evals
 
 ```bash
-# Gate A: deterministic unit, regression, safety, and 1,000-note latency suite (75 tests)
+# Gate A: deterministic unit, regression, safety, and 1,000-note latency suite (81 tests)
 python3 -m unittest discover -s tests -v
 
 # Gate C: Git history replay (measure span vs file staleness noise on any Git repo)

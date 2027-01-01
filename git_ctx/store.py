@@ -680,9 +680,10 @@ class SessionState:
     stop_reminded: bool = False
     last_failed_cmd: str | None = None
     last_edited_paths: list[str] = field(default_factory=list)
+    pending_inject: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        d: dict[str, Any] = {
             "session_key": self.session_key,
             "shown_brief": self.shown_brief,
             "shown_files": self.shown_files,
@@ -693,12 +694,16 @@ class SessionState:
             "last_failed_cmd": self.last_failed_cmd,
             "last_edited_paths": self.last_edited_paths,
         }
+        if self.pending_inject:
+            d["pending_inject"] = self.pending_inject[:2]
+        return d
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any], session_key: str) -> SessionState:
         sb = raw.get("shown_brief")
         sf = raw.get("shown_files")
         ep = raw.get("last_edited_paths")
+        pi = raw.get("pending_inject")
         return cls(
             session_key=session_key,
             shown_brief=dict(sb) if isinstance(sb, dict) else {},
@@ -709,6 +714,7 @@ class SessionState:
             stop_reminded=bool(raw.get("stop_reminded", False)),
             last_failed_cmd=raw.get("last_failed_cmd") if isinstance(raw.get("last_failed_cmd"), str) else None,
             last_edited_paths=[p for p in ep if isinstance(p, str)][:3] if isinstance(ep, list) else [],
+            pending_inject=[p[:1000] for p in pi if isinstance(p, str) and p][:2] if isinstance(pi, list) else [],
         )
 
 

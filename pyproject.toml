@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "git-ctx"
-version = "0.2.1"
+version = "0.2.2"
 description = "Code-anchored engineering notes with staleness tracking for AI coding agents"
 readme = "README.md"
 license = { file = "LICENSE" }

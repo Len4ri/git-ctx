@@ -30,7 +30,7 @@ def _fast_hook_dispatch(argv: list[str]) -> int | None:
     if (
         len(argv) >= 2
         and argv[0] == "hook"
-        and argv[1] in ("claude", "codex")
+        and argv[1] in ("claude", "codex", "antigravity", "cursor", "gemini")
         and all(a == "--user" for a in argv[2:])
     ):
         from .hook import run_hook_stdin
@@ -603,20 +603,40 @@ def _build_parser():
     p_share.add_argument("--update", action="store_true", help="Overwrite an existing shared copy in .ctx/notes/")
     p_share.add_argument("--yes", action="store_true", help="Skip interactive confirmation")
 
-    p_inst = sub.add_parser("install", help="Install hooks for claude (project or --user) or codex")
-    p_inst.add_argument("client", choices=("claude", "codex"))
-    p_inst.add_argument("--user", dest="user_level", action="store_true", help="Install into user-level ~/.claude/settings.json (applies to all repos/worktrees)")
+    p_inst = sub.add_parser(
+        "install",
+        help="Install hooks (claude/codex/antigravity/cursor/gemini) or universal AGENTS.md (`agents`)",
+    )
+    p_inst.add_argument("client", choices=("claude", "codex", "antigravity", "cursor", "gemini", "agents"))
+    p_inst.add_argument(
+        "--user",
+        dest="user_level",
+        action="store_true",
+        help="Install globally into user-level config (supported for claude, antigravity, cursor, gemini)",
+    )
+    p_inst.add_argument(
+        "--file",
+        dest="file_override",
+        default=None,
+        help="Target repo-relative Markdown file for `agents` (default: AGENTS.md)",
+    )
     p_inst.add_argument("--dry-run", action="store_true", help="Preview config changes without writing")
 
-    p_uninst = sub.add_parser("uninstall", help="Remove git-ctx hooks for claude or codex")
-    p_uninst.add_argument("client", choices=("claude", "codex"))
-    p_uninst.add_argument("--user", dest="user_level", action="store_true", help="Uninstall from user-level ~/.claude/settings.json")
+    p_uninst = sub.add_parser("uninstall", help="Remove git-ctx hooks or AGENTS.md block")
+    p_uninst.add_argument("client", choices=("claude", "codex", "antigravity", "cursor", "gemini", "agents"))
+    p_uninst.add_argument("--user", dest="user_level", action="store_true", help="Uninstall from user-level config")
+    p_uninst.add_argument(
+        "--file",
+        dest="file_override",
+        default=None,
+        help="Target repo-relative Markdown file for `agents` (default: AGENTS.md)",
+    )
     p_uninst.add_argument("--dry-run", action="store_true", help="Preview config changes without writing")
 
     sub.add_parser("doctor", help="Check repository, store, and client hook setup")
 
     p_hook = sub.add_parser("hook", help="Internal stdin/stdout hook handler for clients")
-    p_hook.add_argument("client", choices=("claude", "codex"))
+    p_hook.add_argument("client", choices=("claude", "codex", "antigravity", "cursor", "gemini"))
     p_hook.add_argument("--user", dest="user_level", action="store_true", help=argparse.SUPPRESS)
 
     return parser
@@ -646,12 +666,18 @@ def run(argv: list[str] | None = None) -> int:
     try:
         from .repo import discover_repo
 
-        # `install/uninstall claude --user` can run outside a Git repo too!
+        # `install/uninstall <client> --user` can run outside a Git repo too!
         if args.command in ("install", "uninstall") and getattr(args, "user_level", False):
             from .install import install_client, uninstall_client
 
             fn = install_client if args.command == "install" else uninstall_client
-            for line in fn(None, args.client, dry_run=args.dry_run, user_level=True):
+            for line in fn(
+                None,
+                args.client,
+                dry_run=args.dry_run,
+                user_level=True,
+                file_override=getattr(args, "file_override", None),
+            ):
                 print(line)
             return 0
 
@@ -677,13 +703,25 @@ def run(argv: list[str] | None = None) -> int:
         if args.command == "install":
             from .install import install_client
 
-            for line in install_client(repo, args.client, dry_run=args.dry_run, user_level=args.user_level):
+            for line in install_client(
+                repo,
+                args.client,
+                dry_run=args.dry_run,
+                user_level=args.user_level,
+                file_override=args.file_override,
+            ):
                 print(line)
             return 0
         if args.command == "uninstall":
             from .install import uninstall_client
 
-            for line in uninstall_client(repo, args.client, dry_run=args.dry_run, user_level=args.user_level):
+            for line in uninstall_client(
+                repo,
+                args.client,
+                dry_run=args.dry_run,
+                user_level=args.user_level,
+                file_override=args.file_override,
+            ):
                 print(line)
             return 0
         if args.command == "doctor":
